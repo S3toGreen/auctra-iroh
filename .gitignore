@@ -1,0 +1,4 @@
+/target
+
+# Local operator scratch: holds a live iroh-services project secret, never commit it.
+iroh_test
