@@ -5,6 +5,15 @@ use clap::{Parser, Subcommand};
 
 use auctra_iroh::{ClientArgs, HostArgs, PairArgs, run_client, run_host, run_pair};
 
+/// Reads a secret from the environment first: unlike argv, `/proc/<pid>/environ` is not readable by
+/// other users.
+fn env_or_arg(name: &str, arg: Option<String>) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Some(value.trim().to_string()),
+        _ => arg,
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "auctra-iroh",
@@ -26,8 +35,10 @@ enum Command {
         target: SocketAddr,
         #[arg(long)]
         control_listen: SocketAddr,
+        /// 64-hex control/preamble secret. Prefer AUCTRAFLOW_SIDECAR_SECRET: an argument is
+        /// world-readable in the process table on Linux.
         #[arg(long)]
-        sidecar_secret: String,
+        sidecar_secret: Option<String>,
         #[arg(long, value_delimiter = ',')]
         relays: Vec<String>,
         /// iroh-services project API secret (defaults to IROH_SERVICES_API_SECRET).
@@ -52,8 +63,11 @@ enum Command {
     Pair {
         #[arg(long)]
         data_dir: PathBuf,
+        /// Invitation URI. Prefer AUCTRAFLOW_PAIR_URI so the single-use code is not visible in
+        /// the process table.
         #[arg(long)]
-        uri: String,
+        uri: Option<String>,
+        /// Pairing code (prefer AUCTRAFLOW_PAIR_CODE).
         #[arg(long)]
         code: Option<String>,
         #[arg(long, value_delimiter = ',')]
@@ -75,16 +89,24 @@ async fn main() {
             sidecar_secret,
             relays,
             iroh_services_secret,
-        } => run_host(HostArgs {
-            data_dir,
-            target,
-            control_listen,
-            sidecar_secret,
-            relays,
-            services_secret: iroh_services_secret,
-        })
-        .await
-        .map(|_| 0),
+        } => {
+            let secret = env_or_arg("AUCTRAFLOW_SIDECAR_SECRET", sidecar_secret);
+            match secret {
+                Some(sidecar_secret) => run_host(HostArgs {
+                    data_dir,
+                    target,
+                    control_listen,
+                    sidecar_secret,
+                    relays,
+                    services_secret: iroh_services_secret,
+                })
+                .await
+                .map(|_| 0),
+                None => Err(anyhow::anyhow!(
+                    "missing sidecar secret: set AUCTRAFLOW_SIDECAR_SECRET (preferred) or --sidecar-secret"
+                )),
+            }
+        }
         Command::Client {
             data_dir,
             target_node,
@@ -107,14 +129,21 @@ async fn main() {
             relays,
             iroh_services_secret,
         } => {
-            run_pair(PairArgs {
-                data_dir,
-                uri,
-                code,
-                relays,
-                services_secret: iroh_services_secret,
-            })
-            .await
+            let uri = env_or_arg("AUCTRAFLOW_PAIR_URI", uri);
+            let code = env_or_arg("AUCTRAFLOW_PAIR_CODE", code);
+            match uri {
+                Some(uri) => run_pair(PairArgs {
+                    data_dir,
+                    uri,
+                    code,
+                    relays,
+                    services_secret: iroh_services_secret,
+                })
+                .await,
+                None => Err(anyhow::anyhow!(
+                    "missing invitation: set AUCTRAFLOW_PAIR_URI (preferred) or --uri"
+                )),
+            }
         }
     };
 

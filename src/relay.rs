@@ -1,9 +1,10 @@
 //! Half-close-correct bidirectional relay between a QUIC bi-stream and a TCP socket.
 //!
-//! Both copies run under `tokio::join!` so a normal end of one direction propagates as a FIN and
-//! lets the opposite direction drain: `tcp_tx.shutdown()` finishes toward TCP, `send.finish()`
-//! finishes toward QUIC. Only a cancellation (revocation) or an I/O error forces both halves to be
-//! dropped, which resets both transports.
+//! Both copies run under `tokio::try_join!`: a normal end of one direction propagates as a FIN and
+//! lets the opposite direction drain (`tcp_tx.shutdown()` finishes toward TCP, `send.finish()`
+//! finishes toward QUIC), while the first I/O error drops the sibling immediately — otherwise a
+//! reset QUIC stream whose TCP peer keeps writing would hang the task forever. Cancellation
+//! (revocation) resets both transports.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -66,11 +67,15 @@ pub async fn relay_tcp(
             let _ = send.reset(VarInt::from_u32(0));
             bail!("revoked");
         }
-        (up, down) = async { tokio::join!(to_tcp, to_quic) } => {
-            match (up, down) {
-                (Ok(_), Ok(_)) => Ok(()),
-                (Err(err), _) => Err(err).context("relaying QUIC -> TCP"),
-                (_, Err(err)) => Err(err).context("relaying TCP -> QUIC"),
+        result = async { tokio::try_join!(to_tcp, to_quic) } => {
+            match result {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    // Drop both halves now: this resets the QUIC send side and closes the TCP
+                    // socket, so the peer sees the failure instead of a half-open stream.
+                    let _ = send.reset(VarInt::from_u32(0));
+                    Err(err).context("relaying stream")
+                }
             }
         }
     }

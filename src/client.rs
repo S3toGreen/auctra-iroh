@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use iroh::endpoint::Connection;
+use iroh::endpoint::{ApplicationClose, Connection, ConnectionError};
 use iroh::{Endpoint, EndpointId, SecretKey};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -17,6 +17,8 @@ use crate::proto::ALPN_RPC;
 use crate::relay;
 
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
+/// Application close code the host uses after an operator revokes this device.
+const CLOSE_REVOKED: u32 = 0x52;
 
 pub struct ClientArgs {
     pub data_dir: PathBuf,
@@ -52,7 +54,7 @@ pub async fn run_client(args: ClientArgs) -> Result<()> {
     let bound = listener.local_addr()?;
 
     let (tx, rx) = watch::channel::<Option<Connection>>(None);
-    tokio::spawn(supervise(endpoint.clone(), remote, tx));
+    let mut supervisor = tokio::spawn(supervise(endpoint.clone(), remote, tx));
 
     println!(
         "CLIENT:READY port={} node={}",
@@ -93,13 +95,29 @@ pub async fn run_client(args: ClientArgs) -> Result<()> {
         }
     };
 
+    let mut revoked = false;
     tokio::select! {
         _ = accept => {}
+        _ = &mut supervisor => revoked = true,
         _ = tokio::signal::ctrl_c() => log("ctrl-c received, shutting down"),
     }
 
     endpoint.close().await;
+    if revoked {
+        // Terminal state: the ControlApp must stop reconnecting and tell the operator to re-pair.
+        println!("CLIENT:REVOKED");
+        let _ = std::io::stdout().flush();
+        return Ok(());
+    }
     Ok(())
+}
+
+fn is_revoked(reason: &ConnectionError) -> bool {
+    matches!(
+        reason,
+        ConnectionError::ApplicationClosed(ApplicationClose { error_code, .. })
+            if error_code.into_inner() == CLOSE_REVOKED as u64
+    )
 }
 
 async fn wait_for_connection(mut rx: watch::Receiver<Option<Connection>>) -> Option<Connection> {
@@ -133,8 +151,12 @@ async fn supervise(
             Ok(conn) => {
                 log(&format!("client connected to {}", remote.id.to_z32()));
                 tx.send_replace(Some(conn.clone()));
-                let _ = conn.closed().await;
+                let reason = conn.closed().await;
                 tx.send_replace(None);
+                if is_revoked(&reason) {
+                    log("this device was revoked by the master; stopping");
+                    return;
+                }
                 log("client disconnected");
                 if started.elapsed() >= Duration::from_secs(60) {
                     backoff = 1;
@@ -153,5 +175,25 @@ async fn supervise(
         log(&format!("reconnecting in {:?}", jitter));
         tokio::time::sleep(jitter).await;
         backoff = (backoff * 2).min(30);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revoked_close_code_is_recognised() {
+        let revoked = ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: CLOSE_REVOKED.into(),
+            reason: b"revoked".to_vec().into(),
+        });
+        assert!(is_revoked(&revoked));
+
+        let unauthorized = ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: 0x51u32.into(),
+            reason: b"unauthorized".to_vec().into(),
+        });
+        assert!(!is_revoked(&unauthorized));
     }
 }

@@ -62,23 +62,19 @@ async fn start_mock(mode: MockMode) -> Mock {
                 let mut buf = [0u8; 512];
                 let mut pending: Vec<u8> = Vec::new();
                 // First line is the AUCTRA1 preamble written by the host.
-                let leftover: Vec<u8>;
-                loop {
-                    while !pending.contains(&b'\n') {
-                        match socket.read(&mut buf).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => pending.extend_from_slice(&buf[..n]),
-                        }
-                        if pending.len() > 512 {
-                            return;
-                        }
+                while !pending.contains(&b'\n') {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => pending.extend_from_slice(&buf[..n]),
                     }
-                    let pos = pending.iter().position(|b| *b == b'\n').unwrap();
-                    let line = String::from_utf8_lossy(&pending[..pos]).to_string();
-                    preambles.lock().unwrap().push(line);
-                    leftover = pending[pos + 1..].to_vec();
-                    break;
+                    if pending.len() > 512 {
+                        return;
+                    }
                 }
+                let pos = pending.iter().position(|b| *b == b'\n').unwrap();
+                let line = String::from_utf8_lossy(&pending[..pos]).to_string();
+                preambles.lock().unwrap().push(line);
+                let leftover: Vec<u8> = pending[pos + 1..].to_vec();
 
                 let mut half_closed = false;
                 if !leftover.is_empty() {
