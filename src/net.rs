@@ -113,15 +113,41 @@ pub async fn build_endpoint_with(
     Ok(endpoint)
 }
 
-/// Dials `target` with an explicit relay list when one is configured, otherwise lets the address
-/// lookup service (n0 DNS) resolve the endpoint.
-pub fn endpoint_addr(target: iroh::EndpointId, relays: &[RelayUrl]) -> iroh::EndpointAddr {
-    if relays.is_empty() {
-        iroh::EndpointAddr::new(target)
-    } else {
-        iroh::EndpointAddr::from_parts(
-            target,
-            relays.iter().cloned().map(iroh::TransportAddr::Relay),
-        )
+/// Parses comma-separated socket addresses (`ip:port`) for direct dialing on a LAN or on the same
+/// host, where a relay/DNS round trip is pointless.
+pub fn parse_direct(values: &[String]) -> Result<Vec<std::net::SocketAddr>> {
+    let mut addrs = Vec::new();
+    for value in values {
+        for part in value.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let addr: std::net::SocketAddr = part
+                .parse()
+                .with_context(|| format!("invalid direct address {part}"))?;
+            addrs.push(addr);
+        }
     }
+    Ok(addrs)
+}
+
+/// Dials `target` with explicit addresses when available, otherwise lets the address lookup
+/// service (n0 DNS) resolve the endpoint.
+pub fn endpoint_addr(
+    target: iroh::EndpointId,
+    relays: &[RelayUrl],
+    direct: &[std::net::SocketAddr],
+) -> iroh::EndpointAddr {
+    if relays.is_empty() && direct.is_empty() {
+        return iroh::EndpointAddr::new(target);
+    }
+    iroh::EndpointAddr::from_parts(
+        target,
+        relays
+            .iter()
+            .cloned()
+            .map(iroh::TransportAddr::Relay)
+            .chain(direct.iter().copied().map(iroh::TransportAddr::Ip)),
+    )
 }

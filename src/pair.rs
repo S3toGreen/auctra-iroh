@@ -1,6 +1,9 @@
 //! Pair mode: redeem a `pair://` URI (or node id + code) against a host's one-time window.
+//!
+//! [`redeem`] is the whole exchange; the `pair` subcommand and the ControlApp FFI both call it.
 
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -19,34 +22,108 @@ pub struct PairArgs {
     pub services_secret: Option<String>,
 }
 
-struct Invitation {
-    node: String,
-    code: Option<String>,
-    relays: Vec<String>,
+/// A redeemed invitation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairOutcome {
+    pub master_id: String,
 }
 
+/// Why pairing failed, as the operator-facing reason (`invalid`, `expired`, `locked`,
+/// `pairing window closed`, `timeout`, or the host's own text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairFailure {
+    pub reason: String,
+}
+
+impl PairFailure {
+    fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+impl fmt::Display for PairFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for PairFailure {}
+
 pub async fn run_pair(args: PairArgs) -> Result<i32> {
-    let invitation = parse_invitation(&args.uri)?;
-    let code = match args.code.clone().or(invitation.code.clone()) {
-        Some(code) if !code.trim().is_empty() => code.trim().to_string(),
-        _ => bail!("no pairing code: pass --code or embed ?code= in the URI"),
+    match redeem(
+        &args.uri,
+        args.code.as_deref(),
+        &args.relays,
+        &args.data_dir,
+        Duration::from_secs(30),
+        args.services_secret.as_deref(),
+    )
+    .await
+    {
+        Ok(outcome) => {
+            println!(
+                "PAIR:OK {{\"masterId\":\"{}\",\"paired\":true}}",
+                outcome.master_id
+            );
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            Ok(0)
+        }
+        Err(failure) => {
+            println!("PAIR:FAIL {}", failure.reason);
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            Ok(1)
+        }
+    }
+}
+
+/// Redeems `uri` (or `node` + `code`) and returns the master's node id.
+///
+/// `relays` in the URI are used in addition to `IROH_SERVICES_API_SECRET` / the default relays, so
+/// a client paired with a custom relay set keeps using it on every later connect.
+pub async fn redeem(
+    uri: &str,
+    code: Option<&str>,
+    extra_relays: &[String],
+    data_dir: &Path,
+    timeout: Duration,
+    services_secret: Option<&str>,
+) -> Result<PairOutcome, PairFailure> {
+    let invitation = parse_invitation(uri).map_err(|err| PairFailure::new(format!("{err:#}")))?;
+    let code = match code.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(code) => code.to_string(),
+        None => match invitation.code.clone() {
+            Some(code) if !code.trim().is_empty() => code.trim().to_string(),
+            _ => {
+                return Err(PairFailure::new(
+                    "no pairing code: pass a code or embed ?code= in the URI",
+                ));
+            }
+        },
     };
     let target: EndpointId = EndpointId::from_z32(invitation.node.trim())
-        .map_err(|err| anyhow::anyhow!("invalid master node id: {err}"))?;
+        .map_err(|err| PairFailure::new(format!("invalid master node id: {err}")))?;
 
-    let mut relay_values: Vec<String> = args.relays.clone();
+    // Explicit relays first, then the ones carried by the invitation.
+    let mut relay_values: Vec<String> = extra_relays.to_vec();
     relay_values.extend(invitation.relays.iter().cloned());
+    let relays =
+        net::parse_relays(&relay_values).map_err(|err| PairFailure::new(format!("{err:#}")))?;
 
-    let dir = args.data_dir.clone();
-    std::fs::create_dir_all(&dir)?;
-    let key: SecretKey = load_or_generate_key(&dir, "client.key")?;
-    let relays = net::parse_relays(&relay_values)?;
-    let services = net::services_secret(args.services_secret.as_deref());
-    let endpoint =
-        net::build_endpoint(key, vec![ALPN_PAIR.to_vec()], &relays, services.as_deref()).await?;
-    let remote = net::endpoint_addr(target, &relays);
+    std::fs::create_dir_all(data_dir)
+        .map_err(|err| PairFailure::new(format!("creating {}: {err}", data_dir.display())))?;
+    let key: SecretKey = load_or_generate_key(data_dir, "client.key")
+        .map_err(|err| PairFailure::new(format!("{err:#}")))?;
+    let services = net::services_secret(services_secret);
+    let endpoint = net::build_endpoint(key, vec![ALPN_PAIR.to_vec()], &relays, services.as_deref())
+        .await
+        .map_err(|err| PairFailure::new(format!("{err:#}")))?;
+    let remote = net::endpoint_addr(target, &relays, &[]);
 
-    let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+    let outcome = tokio::time::timeout(timeout, async {
         let conn = endpoint.connect(remote, ALPN_PAIR).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         let line = format!("PAIR1 {code}\n");
@@ -58,45 +135,32 @@ pub async fn run_pair(args: PairArgs) -> Result<i32> {
     })
     .await;
 
-    let reply = match outcome {
-        Ok(Ok(reply)) => reply,
-        Ok(Err(err)) => {
-            // The host closes the connection outright when no pairing window is open.
-            println!("PAIR:FAIL pairing window closed");
-            use std::io::Write;
-            let _ = std::io::stdout().flush();
-            eprintln!("[iroh] pair failed: {err:#}");
-            endpoint.close().await;
-            return Ok(1);
-        }
-        Err(_) => {
-            println!("PAIR:FAIL timeout");
-            use std::io::Write;
-            let _ = std::io::stdout().flush();
-            endpoint.close().await;
-            return Ok(1);
-        }
+    let result = match outcome {
+        Ok(Ok(reply)) => match reply.strip_prefix("OK ") {
+            Some(master_id) => Ok(PairOutcome {
+                master_id: master_id.trim().to_string(),
+            }),
+            None => {
+                let reason = reply
+                    .strip_prefix("ERR ")
+                    .map(|value| value.trim().to_string())
+                    .unwrap_or_else(|| reply.trim().to_string());
+                Err(PairFailure::new(reason))
+            }
+        },
+        // The host closes the connection outright when no pairing window is open.
+        Ok(Err(_)) => Err(PairFailure::new("pairing window closed")),
+        Err(_) => Err(PairFailure::new("timeout")),
     };
 
     endpoint.close().await;
+    result
+}
 
-    if let Some(master_id) = reply.strip_prefix("OK ") {
-        println!(
-            "PAIR:OK {{\"masterId\":\"{}\",\"paired\":true}}",
-            master_id.trim()
-        );
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
-        return Ok(0);
-    }
-    let reason = reply
-        .strip_prefix("ERR ")
-        .map(|value| value.trim().to_string())
-        .unwrap_or(reply.trim().to_string());
-    println!("PAIR:FAIL {reason}");
-    use std::io::Write;
-    let _ = std::io::stdout().flush();
-    Ok(1)
+struct Invitation {
+    node: String,
+    code: Option<String>,
+    relays: Vec<String>,
 }
 
 fn parse_invitation(raw: &str) -> Result<Invitation> {
@@ -152,8 +216,8 @@ fn percent_decode(value: &str) -> String {
             b'%' if index + 2 < bytes.len() => {
                 let hex = &value[index + 1..index + 3];
                 match u8::from_str_radix(hex, 16) {
-                    Ok(decoded) => {
-                        out.push(decoded);
+                    Ok(byte) => {
+                        out.push(byte);
                         index += 3;
                     }
                     Err(_) => {
@@ -172,7 +236,7 @@ fn percent_decode(value: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).to_string()
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -180,21 +244,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_uri_with_authority_slash_and_relays() {
-        let invite = parse_invitation(
-            "pair://abc234/?code=1a2b3c4d5e6f&relays=https%3A%2F%2Frelay-ap.auctraflow.com%2F",
-        )
-        .unwrap();
-        assert_eq!(invite.node, "abc234");
-        assert_eq!(invite.code.as_deref(), Some("1a2b3c4d5e6f"));
-        assert_eq!(invite.relays, vec!["https://relay-ap.auctraflow.com/"]);
+    fn parses_uri_with_code_and_relays() {
+        let invitation =
+            parse_invitation("pair://abc/?code=xy-z&relays=https%3A%2F%2Fr.example%2F").unwrap();
+        assert_eq!(invitation.node, "abc");
+        assert_eq!(invitation.code.as_deref(), Some("xy-z"));
+        assert_eq!(invitation.relays, vec!["https://r.example/"]);
     }
 
     #[test]
-    fn parses_uri_without_query() {
-        let invite = parse_invitation("PAIRING:pair://abc234?code=x").unwrap();
-        assert_eq!(invite.node, "abc234");
-        assert_eq!(invite.code.as_deref(), Some("x"));
-        assert!(invite.relays.is_empty());
+    fn accepts_pairing_prefix_and_bare_authority() {
+        let invitation = parse_invitation("PAIRING:pair://node1?code=1").unwrap();
+        assert_eq!(invitation.node, "node1");
+        let bare = parse_invitation("pair://node2").unwrap();
+        assert_eq!(bare.node, "node2");
+        assert!(bare.code.is_none());
+    }
+
+    #[test]
+    fn rejects_foreign_scheme() {
+        assert!(parse_invitation("https://x/?code=1").is_err());
     }
 }

@@ -55,6 +55,9 @@ enum Command {
         listen: SocketAddr,
         #[arg(long, value_delimiter = ',')]
         relays: Vec<String>,
+        /// `ip:port` addresses to dial directly (LAN or same host), skipping relay/DNS discovery.
+        #[arg(long, value_delimiter = ',')]
+        direct: Vec<String>,
         /// iroh-services project API secret (defaults to IROH_SERVICES_API_SECRET).
         #[arg(long)]
         iroh_services_secret: Option<String>,
@@ -112,12 +115,14 @@ async fn main() {
             target_node,
             listen,
             relays,
+            direct,
             iroh_services_secret,
         } => run_client(ClientArgs {
             data_dir,
             target_node,
             listen,
             relays,
+            direct,
             services_secret: iroh_services_secret,
         })
         .await
@@ -132,14 +137,16 @@ async fn main() {
             let uri = env_or_arg("AUCTRAFLOW_PAIR_URI", uri);
             let code = env_or_arg("AUCTRAFLOW_PAIR_CODE", code);
             match uri {
-                Some(uri) => run_pair(PairArgs {
-                    data_dir,
-                    uri,
-                    code,
-                    relays,
-                    services_secret: iroh_services_secret,
-                })
-                .await,
+                Some(uri) => {
+                    run_pair(PairArgs {
+                        data_dir,
+                        uri,
+                        code,
+                        relays,
+                        services_secret: iroh_services_secret,
+                    })
+                    .await
+                }
                 None => Err(anyhow::anyhow!(
                     "missing invitation: set AUCTRAFLOW_PAIR_URI (preferred) or --uri"
                 )),
