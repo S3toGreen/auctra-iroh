@@ -92,6 +92,18 @@ impl ClientSession {
         let port = listener.local_addr()?.port();
 
         let (events, receiver) = mpsc::unbounded_channel();
+        if !direct.is_empty() {
+            // Visible proof for operators (and tests) that the relay was not the chosen path.
+            let _ = events.send(ClientEvent::Log(format!(
+                "using {} direct address(es): {}",
+                direct.len(),
+                direct
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )));
+        }
         let cancel = CancellationToken::new();
 
         let (tx, rx) = watch::channel::<Option<Connection>>(None);

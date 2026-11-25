@@ -112,6 +112,8 @@ pub async fn redeem(
     relay_values.extend(invitation.relays.iter().cloned());
     let relays =
         net::parse_relays(&relay_values).map_err(|err| PairFailure::new(format!("{err:#}")))?;
+    let direct = net::parse_direct(&invitation.direct)
+        .map_err(|err| PairFailure::new(format!("{err:#}")))?;
 
     std::fs::create_dir_all(data_dir)
         .map_err(|err| PairFailure::new(format!("creating {}: {err}", data_dir.display())))?;
@@ -121,7 +123,7 @@ pub async fn redeem(
     let endpoint = net::build_endpoint(key, vec![ALPN_PAIR.to_vec()], &relays, services.as_deref())
         .await
         .map_err(|err| PairFailure::new(format!("{err:#}")))?;
-    let remote = net::endpoint_addr(target, &relays, &[]);
+    let remote = net::endpoint_addr(target, &relays, &direct);
 
     let outcome = tokio::time::timeout(timeout, async {
         let conn = endpoint.connect(remote, ALPN_PAIR).await?;
@@ -161,6 +163,7 @@ struct Invitation {
     node: String,
     code: Option<String>,
     relays: Vec<String>,
+    direct: Vec<String>,
 }
 
 fn parse_invitation(raw: &str) -> Result<Invitation> {
@@ -179,6 +182,7 @@ fn parse_invitation(raw: &str) -> Result<Invitation> {
     }
     let mut code = None;
     let mut relays = Vec::new();
+    let mut direct = Vec::new();
     for pair in query.split('&') {
         if pair.is_empty() {
             continue;
@@ -197,6 +201,13 @@ fn parse_invitation(raw: &str) -> Result<Invitation> {
                     .filter(|item| !item.is_empty())
                     .collect();
             }
+            "direct" => {
+                direct = value
+                    .split(',')
+                    .map(|item| item.trim().to_string())
+                    .filter(|item| !item.is_empty())
+                    .collect();
+            }
             _ => {}
         }
     }
@@ -204,6 +215,7 @@ fn parse_invitation(raw: &str) -> Result<Invitation> {
         node: node.to_string(),
         code,
         relays,
+        direct,
     })
 }
 
@@ -245,11 +257,17 @@ mod tests {
 
     #[test]
     fn parses_uri_with_code_and_relays() {
-        let invitation =
-            parse_invitation("pair://abc/?code=xy-z&relays=https%3A%2F%2Fr.example%2F").unwrap();
+        let invitation = parse_invitation(
+            "pair://abc/?code=xy-z&relays=https%3A%2F%2Fr.example%2F&direct=192.168.1.5%3A41000%2C127.0.0.1%3A41000",
+        )
+        .unwrap();
         assert_eq!(invitation.node, "abc");
         assert_eq!(invitation.code.as_deref(), Some("xy-z"));
         assert_eq!(invitation.relays, vec!["https://r.example/"]);
+        assert_eq!(
+            invitation.direct,
+            vec!["192.168.1.5:41000", "127.0.0.1:41000"]
+        );
     }
 
     #[test]

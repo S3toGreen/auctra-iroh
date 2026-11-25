@@ -60,6 +60,8 @@ pub struct HostState {
     pub offer: Mutex<Option<Offer>>,
     pub active: Mutex<HashMap<EndpointId, Vec<ActivePeer>>>,
     pub relays: Vec<String>,
+    /// Addresses a peer may dial directly (loopback + LAN interfaces) on this endpoint's UDP port.
+    pub direct: Vec<SocketAddr>,
 }
 
 static ACTIVE_ID: AtomicU64 = AtomicU64::new(1);
@@ -104,6 +106,7 @@ pub fn prepare_host(endpoint: &iroh::Endpoint, config: HostConfig) -> Result<Arc
         offer: Mutex::new(None),
         active: Mutex::new(HashMap::new()),
         relays,
+        direct: net::direct_addresses(endpoint),
     }))
 }
 
@@ -176,7 +179,16 @@ pub async fn run_host(args: HostArgs) -> Result<()> {
             state.relays.join(",")
         }
     ));
-    println!("HOST:READY node={}", state.master_id.to_z32());
+    let direct: Vec<String> = state.direct.iter().map(ToString::to_string).collect();
+    println!(
+        "HOST:READY node={}{}",
+        state.master_id.to_z32(),
+        if direct.is_empty() {
+            String::new()
+        } else {
+            format!(" direct={}", direct.join(","))
+        }
+    );
     use std::io::Write;
     let _ = std::io::stdout().flush();
 

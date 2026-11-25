@@ -94,6 +94,7 @@ async fn status(State(state): State<Arc<HostState>>) -> Json<Value> {
         let active = state.active.lock().await;
         active.keys().map(|id| id.to_z32()).collect()
     };
+    let direct: Vec<String> = state.direct.iter().map(ToString::to_string).collect();
     Json(json!({
         "masterId": state.master_id.to_z32(),
         "pairingOpen": open,
@@ -101,6 +102,7 @@ async fn status(State(state): State<Arc<HostState>>) -> Json<Value> {
         "attemptsLeft": attempts_left,
         "online": online,
         "relays": state.relays,
+        "direct": direct,
     }))
 }
 
@@ -133,9 +135,11 @@ async fn start_pairing(State(state): State<Arc<HostState>>, body: Bytes) -> Resp
         });
     }
     println!("[iroh] pairing window opened ttl={ttl}s attempts={max_attempts}");
+    let direct: Vec<String> = state.direct.iter().map(ToString::to_string).collect();
     Json(json!({
         "code": code,
         "expiresAtUnix": unix_now() + ttl,
+        "direct": direct,
     }))
     .into_response()
 }
