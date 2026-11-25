@@ -132,6 +132,64 @@ pub async fn build_endpoint_with(
     Ok(endpoint)
 }
 
+/// Dashboard name for this endpoint role: `auctraflow-<role>@<hostname>`, which is what the
+/// iroh-services endpoint list shows next to the node id.
+pub fn reporting_name(role: &str) -> String {
+    let host = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_default();
+    let host = host.trim();
+    let name = if host.is_empty() {
+        format!("auctraflow-{role}")
+    } else {
+        format!("auctraflow-{role}@{host}")
+    };
+    name.chars().take(128).collect()
+}
+
+/// Registers this endpoint with iroh-services so the project dashboard lists it and its traffic.
+///
+/// `preset()` only authenticates the relay; it does not report anything, which is why an endpoint
+/// can be happily relaying while the dashboard shows nothing. The client below is the reporter: it
+/// authenticates with the same API secret, sets the display name, and pushes endpoint metrics on an
+/// interval. The task owns the client for the process lifetime (dropping the client aborts the
+/// actor) and parks; a failure is logged once and never affects ingress.
+pub fn spawn_reporting(endpoint: Endpoint, secret: String, role: &'static str) {
+    tokio::spawn(async move {
+        let name = reporting_name(role);
+        let built = iroh_services::Client::builder(&endpoint)
+            .api_secret_from_str(&secret)
+            .and_then(|builder| builder.name(name.clone()));
+        let client = match built {
+            Ok(builder) => match builder.build().await {
+                Ok(client) => client,
+                Err(err) => {
+                    println!("[iroh] iroh-services: dashboard reporting unavailable: {err:#}");
+                    return;
+                }
+            },
+            Err(err) => {
+                println!("[iroh] iroh-services: dashboard reporting unavailable: {err:#}");
+                return;
+            }
+        };
+
+        // `ping` proves the backend accepted the capability, unlike a lazily failing actor.
+        match client.ping().await {
+            Ok(_) => println!(
+                "[iroh] iroh-services: endpoint {name} registered (metrics pushed to the dashboard)"
+            ),
+            Err(err) => {
+                println!("[iroh] iroh-services: endpoint {name} registered, ping failed: {err:#}")
+            }
+        }
+
+        // Park: `client` must outlive this task, and the task must outlive the endpoint.
+        let _keep = client;
+        std::future::pending::<()>().await
+    });
+}
+
 /// One-line description of every open QUIC path of `conn`, with the byte counters the endpoint
 /// actually sent and received on each. This is the ground truth an operator (or a relay dashboard)
 /// is compared against: `relay` means the bytes crossed the relay, `direct` means they did not.

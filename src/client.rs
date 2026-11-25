@@ -94,6 +94,9 @@ impl ClientSession {
         )
         .await?;
         let node_id = endpoint.id().to_z32();
+        if let Some(secret) = services.as_deref() {
+            net::spawn_reporting(endpoint.clone(), secret.to_string(), "client");
+        }
         let remote = net::endpoint_addr(target, &relays, &direct);
 
         let listener = TcpListener::bind(config.listen)

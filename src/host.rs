@@ -171,6 +171,10 @@ pub async fn run_host(args: HostArgs) -> Result<()> {
         ));
     }
 
+    if let Some(secret) = services.as_deref() {
+        net::spawn_reporting(endpoint.clone(), secret.to_string(), "master");
+    }
+
     let state = prepare_host(
         &endpoint,
         HostConfig {
