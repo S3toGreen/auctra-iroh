@@ -79,15 +79,16 @@ fn bearer_authorized(headers: &HeaderMap, secret: &[u8; 32]) -> bool {
 
 async fn status(State(state): State<Arc<HostState>>) -> Json<Value> {
     let now = Instant::now();
-    let (open, expires, attempts_left) = {
+    let (open, expires, attempts_left, paired) = {
         let guard = state.offer.lock().await;
         match guard.as_ref() {
             Some(offer) if now < offer.expires_at => (
                 true,
                 Some(unix_now() + offer.expires_at.saturating_duration_since(now).as_secs()),
                 Some(offer.attempts_left),
+                Some(offer.paired),
             ),
-            _ => (false, None, None),
+            _ => (false, None, None, None),
         }
     };
     let online: Vec<String> = {
@@ -100,6 +101,7 @@ async fn status(State(state): State<Arc<HostState>>) -> Json<Value> {
         "pairingOpen": open,
         "pairingExpiresAtUnix": expires,
         "attemptsLeft": attempts_left,
+        "pairedThisWindow": paired,
         "online": online,
         "relays": state.relays,
         "direct": direct,
@@ -117,7 +119,9 @@ async fn start_pairing(State(state): State<Arc<HostState>>, body: Bytes) -> Resp
             }
         }
     };
-    let ttl = request.ttl_secs.unwrap_or(180).clamp(10, 600);
+    // 900s is the operator default: one window enrolls a phone and a laptop. The cap keeps a
+    // forgotten window from staying live for an hour; the floor keeps tests and demos short.
+    let ttl = request.ttl_secs.unwrap_or(900).clamp(10, 1800);
     let max_attempts = request.max_attempts.unwrap_or(3).clamp(1, 10);
 
     let code = generate_code();
@@ -132,6 +136,7 @@ async fn start_pairing(State(state): State<Arc<HostState>>, body: Bytes) -> Resp
             expires_at: Instant::now() + Duration::from_secs(ttl),
             attempts_left: max_attempts,
             max_attempts,
+            paired: 0,
         });
     }
     println!("[iroh] pairing window opened ttl={ttl}s attempts={max_attempts}");

@@ -37,12 +37,17 @@ pub struct HostArgs {
     pub services_secret: Option<String>,
 }
 
-/// A single open pairing window. Only the SHA-256 of the code is retained.
+/// The open enrollment window. Only the SHA-256 of the code is retained; the plaintext lives in
+/// Master's memory so the operator console can reprint the invitation. Successful redemptions do
+/// not close the window — one code enrolls a phone and a laptop inside the same 15 minutes — and
+/// the attempts budget is shared by every device, so guessing still costs strikes globally.
 pub struct Offer {
     pub code_hash: [u8; 32],
     pub expires_at: Instant,
     pub attempts_left: u32,
     pub max_attempts: u32,
+    /// Devices enrolled through this window so far (shown by the console).
+    pub paired: u32,
 }
 
 pub struct ActivePeer {
@@ -251,7 +256,8 @@ async fn handle_incoming(incoming: Incoming, state: Arc<HostState>) -> Result<()
 }
 
 enum Redeem {
-    Granted,
+    /// Enrolled; carries the running count of devices enrolled by this window.
+    Granted(u32),
     Closed,
     Expired,
     Locked,
@@ -275,8 +281,8 @@ async fn redeem(state: &HostState, code: &str) -> Redeem {
     }
     let digest = Sha256::digest(code.as_bytes());
     if digest.as_slice().ct_eq(&offer.code_hash).into() {
-        *guard = None;
-        return Redeem::Granted;
+        offer.paired += 1;
+        return Redeem::Granted(offer.paired);
     }
     offer.attempts_left -= 1;
     let left = offer.attempts_left;
@@ -332,9 +338,12 @@ async fn handle_pair(conn: Connection, state: Arc<HostState>) -> Result<()> {
 
     let peer = conn.remote_id();
     let reply = match redeem(&state, code).await {
-        Redeem::Granted => {
+        Redeem::Granted(count) => {
             state.allowlist.insert(peer)?;
-            log(&format!("paired device {}", peer.to_z32()));
+            log(&format!(
+                "paired device {} (window still open, {count} enrolled)",
+                peer.to_z32()
+            ));
             format!("OK {}\n", state.master_id.to_z32())
         }
         Redeem::Closed => {

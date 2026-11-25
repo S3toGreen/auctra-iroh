@@ -360,12 +360,12 @@ async fn unpaired_rpc_is_refused_before_tcp() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Invariant 4: one redemption per window, and the allowlist file is the record.
+/// Invariant 4: one enrollment window serves several devices, and the allowlist file is the record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pairing_redeem_once_and_reuse_fails() {
+async fn pairing_window_enrolls_multiple_devices_until_cancelled() {
     let mock = start_mock(MockMode::Echo).await;
     let harness = start_harness(mock.addr).await;
-    let offer = start_pairing(&harness, 180, 3).await;
+    let offer = start_pairing(&harness, 900, 3).await;
     let code = offer["code"].as_str().unwrap().to_string();
     assert_eq!(code.len(), 12);
 
@@ -377,15 +377,51 @@ async fn pairing_redeem_once_and_reuse_fails() {
     assert_eq!(reply, format!("OK {}", harness.endpoint.id().to_z32()));
     assert!(allowlist_file(&harness).contains(&client.id().to_z32()));
 
-    // A second redemption with the same code: the window is gone.
+    // The same code enrolls a second device inside the window; the count is observable.
     let second_dir = client_dir();
     let second = client_endpoint(&second_dir).await;
-    let reuse = pair_attempt(&second, &harness.host_addr, &code).await;
-    assert!(reuse.is_err(), "reused code must not pair: {reuse:?}");
-    assert!(!allowlist_file(&harness).contains(&second.id().to_z32()));
+    assert_eq!(
+        pair_attempt(&second, &harness.host_addr, &code)
+            .await
+            .expect("second device pairs with the same code"),
+        format!("OK {}", harness.endpoint.id().to_z32())
+    );
+    assert!(allowlist_file(&harness).contains(&second.id().to_z32()));
+
+    let status = http(harness.control, "GET", "/status", Some(SECRET_HEX), None).await;
+    let status: serde_json::Value = serde_json::from_str(&status.body).unwrap();
+    assert_eq!(status["pairingOpen"], true);
+    assert_eq!(status["pairedThisWindow"], 2);
+    assert_eq!(
+        status["attemptsLeft"], 3,
+        "successes must not spend strikes"
+    );
+
+    // Cancelling closes the window: the code (and any third device) is now refused.
+    let cancelled = http(
+        harness.control,
+        "POST",
+        "/pairing/cancel",
+        Some(SECRET_HEX),
+        None,
+    )
+    .await;
+    assert_eq!(cancelled.status, 200);
+    let third_dir = client_dir();
+    let third = client_endpoint(&third_dir).await;
+    assert!(
+        pair_attempt(&third, &harness.host_addr, &code)
+            .await
+            .is_err(),
+        "cancelled window must refuse the code"
+    );
+    assert!(!allowlist_file(&harness).contains(&third.id().to_z32()));
+    // Already-enrolled devices are unaffected by the close.
+    assert!(allowlist_file(&harness).contains(&client.id().to_z32()));
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&second_dir);
+    let _ = std::fs::remove_dir_all(&third_dir);
 }
 
 /// Invariant 4: three wrong codes lock the window; an old window expires.
@@ -403,7 +439,7 @@ async fn pairing_three_strikes_and_expiry() {
         .as_secs();
     assert!(
         expires >= now + 9 && expires <= now + 11,
-        "ttlSecs must be clamped into 10..=600"
+        "ttlSecs must be clamped into 10..=1800"
     );
 
     let dir = client_dir();
@@ -622,6 +658,39 @@ async fn control_requires_secret() {
         harness.endpoint.id().to_z32()
     );
     assert_eq!(status["pairingOpen"], false);
+    assert!(status["pairedThisWindow"].is_null());
+}
+
+/// The operator default is a 15-minute window: a body without ttlSecs proves the default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pairing_default_ttl_is_fifteen_minutes() {
+    let mock = start_mock(MockMode::Echo).await;
+    let harness = start_harness(mock.addr).await;
+    let offer = start_pairing(&harness, 900, 3).await;
+    let expires = offer["expiresAtUnix"].as_u64().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(
+        expires >= now + 899 && expires <= now + 901,
+        "900s must survive the clamp, got {} vs {}",
+        expires,
+        now
+    );
+
+    // An over-long request is capped so a forgotten window cannot stay live for hours.
+    let capped = start_pairing(&harness, 86_400, 3).await;
+    let capped = capped["expiresAtUnix"].as_u64().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(
+        capped <= now + 1801,
+        "ttl must cap at 1800s, got {} ahead",
+        capped.saturating_sub(now)
+    );
 }
 
 /// Revoking an unknown device is a 404, not a silent success.
