@@ -106,6 +106,7 @@ pub unsafe extern "C" fn auctra_iroh_start_client(
             relays,
             direct,
             services_secret,
+            relay_only: false,
         })
     });
 

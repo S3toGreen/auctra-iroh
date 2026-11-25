@@ -35,6 +35,9 @@ pub struct HostArgs {
     pub sidecar_secret: String,
     pub relays: Vec<String>,
     pub services_secret: Option<String>,
+    /// Remove every IP transport: peers are reachable through the relay only, and no direct
+    /// address is advertised (they would not work).
+    pub relay_only: bool,
 }
 
 /// The open enrollment window. Only the SHA-256 of the code is retained; the plaintext lives in
@@ -77,6 +80,7 @@ pub struct HostConfig {
     pub sidecar_secret: String,
     pub relays: Vec<String>,
     pub allowlist: Allowlist,
+    pub relay_only: bool,
 }
 
 fn decode_secret(hex_secret: &str) -> Result<[u8; 32]> {
@@ -111,7 +115,11 @@ pub fn prepare_host(endpoint: &iroh::Endpoint, config: HostConfig) -> Result<Arc
         offer: Mutex::new(None),
         active: Mutex::new(HashMap::new()),
         relays,
-        direct: net::direct_addresses(endpoint),
+        direct: if config.relay_only {
+            Vec::new()
+        } else {
+            net::direct_addresses(endpoint)
+        },
     }))
 }
 
@@ -137,13 +145,17 @@ pub async fn run_host(args: HostArgs) -> Result<()> {
     let relays = net::parse_relays(&args.relays)?;
 
     let services = net::services_secret(args.services_secret.as_deref());
-    let endpoint = net::build_endpoint(
+    let endpoint = net::build_endpoint_with_policy(
         key,
         vec![ALPN_RPC.to_vec(), ALPN_PAIR.to_vec()],
         &relays,
         services.as_deref(),
+        args.relay_only,
     )
     .await?;
+    if args.relay_only {
+        log("relay-only: every IP transport removed, direct addresses are not advertised");
+    }
 
     if services.is_some() {
         log("using the iroh-services preset (project access token on the relay map)");
@@ -166,6 +178,7 @@ pub async fn run_host(args: HostArgs) -> Result<()> {
             sidecar_secret: args.sidecar_secret.clone(),
             relays: args.relays.clone(),
             allowlist,
+            relay_only: args.relay_only,
         },
     )?;
 
@@ -237,10 +250,12 @@ async fn handle_incoming(incoming: Incoming, state: Arc<HostState>) -> Result<()
     };
     let peer = conn.remote_id();
     log(&format!(
-        "peer {} alpn={}",
+        "peer {} alpn={} paths: {}",
         peer.to_z32(),
-        String::from_utf8_lossy(&alpn)
+        String::from_utf8_lossy(&alpn),
+        net::summarize_paths(&conn)
     ));
+    net::spawn_path_watcher(conn.clone(), "peer");
 
     if alpn == ALPN_PAIR {
         if let Err(err) = handle_pair(conn.clone(), state.clone()).await {

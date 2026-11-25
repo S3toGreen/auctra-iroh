@@ -44,6 +44,9 @@ enum Command {
         /// iroh-services project API secret (defaults to IROH_SERVICES_API_SECRET).
         #[arg(long)]
         iroh_services_secret: Option<String>,
+        /// Dial through the relay only: no direct IP path is used or advertised.
+        #[arg(long)]
+        relay_only: bool,
     },
     /// Run the device-side client: expose a loopback TCP port onto the Master endpoint.
     Client {
@@ -61,6 +64,9 @@ enum Command {
         /// iroh-services project API secret (defaults to IROH_SERVICES_API_SECRET).
         #[arg(long)]
         iroh_services_secret: Option<String>,
+        /// Dial through the relay only: no direct IP path is used.
+        #[arg(long)]
+        relay_only: bool,
     },
     /// Redeem a pairing URI against a Master's one-time window.
     Pair {
@@ -78,6 +84,9 @@ enum Command {
         /// iroh-services project API secret (defaults to IROH_SERVICES_API_SECRET).
         #[arg(long)]
         iroh_services_secret: Option<String>,
+        /// Pair through the relay only: no direct IP path is used.
+        #[arg(long)]
+        relay_only: bool,
     },
 }
 
@@ -92,6 +101,7 @@ async fn main() {
             sidecar_secret,
             relays,
             iroh_services_secret,
+            relay_only,
         } => {
             let secret = env_or_arg("AUCTRAFLOW_SIDECAR_SECRET", sidecar_secret);
             match secret {
@@ -102,6 +112,7 @@ async fn main() {
                     sidecar_secret,
                     relays,
                     services_secret: iroh_services_secret,
+                    relay_only,
                 })
                 .await
                 .map(|_| 0),
@@ -117,6 +128,7 @@ async fn main() {
             relays,
             direct,
             iroh_services_secret,
+            relay_only,
         } => run_client(ClientArgs {
             data_dir,
             target_node,
@@ -124,6 +136,7 @@ async fn main() {
             relays,
             direct,
             services_secret: iroh_services_secret,
+            relay_only,
         })
         .await
         .map(|_| 0),
@@ -133,6 +146,7 @@ async fn main() {
             code,
             relays,
             iroh_services_secret,
+            relay_only,
         } => {
             let uri = env_or_arg("AUCTRAFLOW_PAIR_URI", uri);
             let code = env_or_arg("AUCTRAFLOW_PAIR_CODE", code);
@@ -144,6 +158,7 @@ async fn main() {
                         code,
                         relays,
                         services_secret: iroh_services_secret,
+                        relay_only,
                     })
                     .await
                 }

@@ -157,6 +157,7 @@ async fn start_harness(target: SocketAddr) -> Harness {
             sidecar_secret: SECRET_HEX.to_string(),
             relays: Vec::new(),
             allowlist,
+            relay_only: false,
         },
     )
     .unwrap();

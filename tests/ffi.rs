@@ -182,6 +182,7 @@ async fn client_abi_relays_bytes_and_reports_revocation() {
             sidecar_secret: SECRET_HEX.to_string(),
             relays: Vec::new(),
             allowlist: allowlist.clone(),
+            relay_only: false,
         },
     )
     .unwrap();

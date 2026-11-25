@@ -31,6 +31,8 @@ pub struct ClientArgs {
     pub relays: Vec<String>,
     pub direct: Vec<String>,
     pub services_secret: Option<String>,
+    /// Remove every IP transport: the peer is reachable through the relay only.
+    pub relay_only: bool,
 }
 
 /// Configuration for one client session. `listen` normally asks the OS for a free loopback port.
@@ -42,6 +44,8 @@ pub struct ClientConfig {
     /// `ip:port` addresses to dial directly (LAN or same host), skipped by relay/DNS discovery.
     pub direct: Vec<String>,
     pub services_secret: Option<String>,
+    /// Remove every IP transport: the peer is reachable through the relay only.
+    pub relay_only: bool,
 }
 
 /// Everything a host of the session needs to know. Delivered in order on one channel.
@@ -81,8 +85,14 @@ impl ClientSession {
         let relays = net::parse_relays(&config.relays)?;
         let direct = net::parse_direct(&config.direct)?;
         let services = net::services_secret(config.services_secret.as_deref());
-        let endpoint =
-            net::build_endpoint(key, vec![ALPN_RPC.to_vec()], &relays, services.as_deref()).await?;
+        let endpoint = net::build_endpoint_with_policy(
+            key,
+            vec![ALPN_RPC.to_vec()],
+            &relays,
+            services.as_deref(),
+            config.relay_only,
+        )
+        .await?;
         let node_id = endpoint.id().to_z32();
         let remote = net::endpoint_addr(target, &relays, &direct);
 
@@ -149,6 +159,7 @@ pub async fn run_client(args: ClientArgs) -> Result<()> {
         relays: args.relays,
         direct: args.direct,
         services_secret: args.services_secret,
+        relay_only: args.relay_only,
     })
     .await?;
 
@@ -287,6 +298,11 @@ async fn supervise(
         match endpoint.connect(remote.clone(), ALPN_RPC).await {
             Ok(conn) => {
                 let _ = events.send(ClientEvent::Connected(remote.id.to_z32()));
+                let _ = events.send(ClientEvent::Log(format!(
+                    "paths: {}",
+                    net::summarize_paths(&conn)
+                )));
+                net::spawn_path_watcher(conn.clone(), "client");
                 tx.send_replace(Some(conn.clone()));
                 let reason = conn.closed().await;
                 tx.send_replace(None);

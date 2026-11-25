@@ -66,6 +66,19 @@ pub async fn build_endpoint(
     relays: &[RelayUrl],
     services_secret: Option<&str>,
 ) -> Result<Endpoint> {
+    build_endpoint_with_policy(secret, alpns, relays, services_secret, false).await
+}
+
+/// `relay_only` removes every IP transport, so the endpoint can reach peers exclusively through the
+/// relay. Used to prove the relay path (and by operators behind a UDP policy that forbids direct
+/// peer traffic); with it, advertising direct addresses would be a lie, so the host publishes none.
+pub async fn build_endpoint_with_policy(
+    secret: SecretKey,
+    alpns: Vec<Vec<u8>>,
+    relays: &[RelayUrl],
+    services_secret: Option<&str>,
+    relay_only: bool,
+) -> Result<Endpoint> {
     let builder = if let Some(api_secret) = services_secret {
         let mut preset = iroh_services::preset()
             .secret_key(secret)
@@ -90,6 +103,12 @@ pub async fn build_endpoint(
             .relay_mode(RelayMode::custom(relays.iter().cloned()))
     };
 
+    let builder = if relay_only {
+        builder.clear_ip_transports()
+    } else {
+        builder
+    };
+
     let endpoint = builder
         .alpns(alpns)
         .bind()
@@ -111,6 +130,86 @@ pub async fn build_endpoint_with(
         .await
         .context("binding iroh endpoint")?;
     Ok(endpoint)
+}
+
+/// One-line description of every open QUIC path of `conn`, with the byte counters the endpoint
+/// actually sent and received on each. This is the ground truth an operator (or a relay dashboard)
+/// is compared against: `relay` means the bytes crossed the relay, `direct` means they did not.
+pub fn summarize_paths(conn: &iroh::endpoint::Connection) -> String {
+    let mut parts = Vec::new();
+    for path in conn.paths().iter() {
+        let stats = path.stats();
+        parts.push(format!(
+            "{}{} {} tx={}B rx={}B rtt={}ms",
+            if path.is_relay() { "relay" } else { "direct" },
+            if path.is_selected() { "*" } else { "" },
+            path.remote_addr(),
+            stats.udp_tx.bytes,
+            stats.udp_rx.bytes,
+            stats.rtt.as_millis(),
+        ));
+    }
+
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join(" | ")
+    }
+}
+
+/// Logs the path whenever the selected transport changes (relay → direct upgrade, or the reverse).
+/// A peer that starts on the relay and is upgraded keeps both paths open, so the transition is the
+/// interesting event; per-path byte counters are printed with it.
+pub fn spawn_path_watcher(conn: iroh::endpoint::Connection, tag: &'static str) {
+    /// A relay→direct upgrade changes the selected path; byte counters move continuously, so those
+    /// are reported on a slow heartbeat instead of every tick.
+    const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last = String::new();
+        let mut last_kind = String::new();
+        let mut last_log = std::time::Instant::now();
+        loop {
+            tokio::select! {
+                _ = conn.closed() => {
+                    println!("[iroh] {tag} closed; last paths: {last}");
+                    break;
+                }
+                _ = ticker.tick() => {
+                    let summary = summarize_paths(&conn);
+                    if summary == last {
+                        continue;
+                    }
+                    let kind = selected_kind(&conn);
+                    let upgraded = !last.is_empty() && kind != last_kind;
+                    if last.is_empty() || upgraded || last_log.elapsed() >= HEARTBEAT {
+                        let label = if last.is_empty() {
+                            "paths"
+                        } else if upgraded {
+                            "paths changed"
+                        } else {
+                            "paths"
+                        };
+                        println!("[iroh] {tag} {label}: {summary}");
+                        last_log = std::time::Instant::now();
+                    }
+                    last = summary;
+                    last_kind = kind;
+                }
+            }
+        }
+    });
+}
+
+/// `relay` / `direct` for the path currently selected for application data.
+fn selected_kind(conn: &iroh::endpoint::Connection) -> String {
+    conn.paths()
+        .iter()
+        .find(|path| path.is_selected())
+        .map(|path| if path.is_relay() { "relay" } else { "direct" }.to_string())
+        .unwrap_or_default()
 }
 
 /// Parses comma-separated socket addresses (`ip:port`) for direct dialing on a LAN or on the same

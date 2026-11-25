@@ -20,6 +20,8 @@ pub struct PairArgs {
     pub code: Option<String>,
     pub relays: Vec<String>,
     pub services_secret: Option<String>,
+    /// Remove every IP transport: the host is reached through the relay only.
+    pub relay_only: bool,
 }
 
 /// A redeemed invitation.
@@ -52,13 +54,14 @@ impl fmt::Display for PairFailure {
 impl std::error::Error for PairFailure {}
 
 pub async fn run_pair(args: PairArgs) -> Result<i32> {
-    match redeem(
+    match redeem_with_policy(
         &args.uri,
         args.code.as_deref(),
         &args.relays,
         &args.data_dir,
         Duration::from_secs(30),
         args.services_secret.as_deref(),
+        args.relay_only,
     )
     .await
     {
@@ -92,6 +95,29 @@ pub async fn redeem(
     timeout: Duration,
     services_secret: Option<&str>,
 ) -> Result<PairOutcome, PairFailure> {
+    redeem_with_policy(
+        uri,
+        code,
+        extra_relays,
+        data_dir,
+        timeout,
+        services_secret,
+        false,
+    )
+    .await
+}
+
+/// As [`redeem`], with the relay-only policy for diagnostics (no IP transport is created).
+#[allow(clippy::too_many_arguments)]
+pub async fn redeem_with_policy(
+    uri: &str,
+    code: Option<&str>,
+    extra_relays: &[String],
+    data_dir: &Path,
+    timeout: Duration,
+    services_secret: Option<&str>,
+    relay_only: bool,
+) -> Result<PairOutcome, PairFailure> {
     let invitation = parse_invitation(uri).map_err(|err| PairFailure::new(format!("{err:#}")))?;
     let code = match code.map(str::trim).filter(|value| !value.is_empty()) {
         Some(code) => code.to_string(),
@@ -120,10 +146,17 @@ pub async fn redeem(
     let key: SecretKey = load_or_generate_key(data_dir, "client.key")
         .map_err(|err| PairFailure::new(format!("{err:#}")))?;
     let services = net::services_secret(services_secret);
-    let endpoint = net::build_endpoint(key, vec![ALPN_PAIR.to_vec()], &relays, services.as_deref())
-        .await
-        .map_err(|err| PairFailure::new(format!("{err:#}")))?;
-    let remote = net::endpoint_addr(target, &relays, &direct);
+    let endpoint = net::build_endpoint_with_policy(
+        key,
+        vec![ALPN_PAIR.to_vec()],
+        &relays,
+        services.as_deref(),
+        relay_only,
+    )
+    .await
+    .map_err(|err| PairFailure::new(format!("{err:#}")))?;
+    // Relay-only means the direct candidates in the invitation are useless; do not dial them.
+    let remote = net::endpoint_addr(target, &relays, if relay_only { &[] } else { &direct });
 
     let outcome = tokio::time::timeout(timeout, async {
         let conn = endpoint.connect(remote, ALPN_PAIR).await?;
