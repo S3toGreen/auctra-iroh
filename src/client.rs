@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use iroh::endpoint::{ApplicationClose, Connection, ConnectionError};
 use iroh::{Endpoint, EndpointId, SecretKey};
+use subtle::ConstantTimeEq;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -17,23 +19,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::keys::load_or_generate_key;
 use crate::net;
-use crate::proto::ALPN_RPC;
+use crate::proto::{ALPN_RPC, CLOSE_REVOKED, auctra2_line};
 use crate::relay;
 
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
-/// Application close code the host uses after an operator revokes this device.
-const CLOSE_REVOKED: u32 = 0x52;
-
-pub struct ClientArgs {
-    pub data_dir: PathBuf,
-    pub target_node: String,
-    pub listen: SocketAddr,
-    pub relays: Vec<String>,
-    pub direct: Vec<String>,
-    pub services_secret: Option<String>,
-    /// Remove every IP transport: the peer is reachable through the relay only.
-    pub relay_only: bool,
-}
+/// Bound on the AUCTRA2 handshake: a peer that sends nothing usable is dropped this fast.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The AUCTRA2 line is `"AUCTRA2 " + 64 hex + "\\n"`; anything longer is not a handshake.
+const MAX_HANDSHAKE_BYTES: usize = 256;
 
 /// Configuration for one client session. `listen` normally asks the OS for a free loopback port.
 pub struct ClientConfig {
@@ -44,6 +37,8 @@ pub struct ClientConfig {
     /// `ip:port` addresses to dial directly (LAN or same host), skipped by relay/DNS discovery.
     pub direct: Vec<String>,
     pub services_secret: Option<String>,
+    /// AUCTRA2 secret the loopback listener demands before relaying (64 hex chars).
+    pub local_secret: Option<String>,
     /// Remove every IP transport: the peer is reachable through the relay only.
     pub relay_only: bool,
 }
@@ -82,6 +77,7 @@ impl ClientSession {
         std::fs::create_dir_all(&config.data_dir)
             .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
         let key: SecretKey = load_or_generate_key(&config.data_dir, "client.key")?;
+        let local_secret = normalize_local_secret(config.local_secret.as_deref())?;
         let relays = net::parse_relays(&config.relays)?;
         let direct = net::parse_direct(&config.direct)?;
         let services = net::services_secret(config.services_secret.as_deref());
@@ -102,6 +98,11 @@ impl ClientSession {
         let port = listener.local_addr()?.port();
 
         let (events, receiver) = mpsc::unbounded_channel();
+        if local_secret.is_none() {
+            let _ = events.send(ClientEvent::Log(
+                "[iroh-client] no local secret; loopback relay is open".to_string(),
+            ));
+        }
         if !direct.is_empty() {
             // Visible proof for operators (and tests) that the relay was not the chosen path.
             let _ = events.send(ClientEvent::Log(format!(
@@ -124,7 +125,13 @@ impl ClientSession {
             events.clone(),
             cancel.clone(),
         ));
-        let acceptor = tokio::spawn(accept_loop(listener, rx, events.clone(), cancel.clone()));
+        let acceptor = tokio::spawn(accept_loop(
+            listener,
+            rx,
+            events.clone(),
+            cancel.clone(),
+            local_secret,
+        ));
 
         Ok(ClientSession {
             port,
@@ -151,59 +158,88 @@ impl ClientSession {
     }
 }
 
-pub async fn run_client(args: ClientArgs) -> Result<()> {
-    let mut session = ClientSession::start(ClientConfig {
-        data_dir: args.data_dir,
-        target_node: args.target_node,
-        listen: args.listen,
-        relays: args.relays,
-        direct: args.direct,
-        services_secret: args.services_secret,
-        relay_only: args.relay_only,
-    })
-    .await?;
+pub async fn run_client(config: ClientConfig) -> Result<()> {
+    let mut session = ClientSession::start(config).await?;
 
-    println!(
+    crate::log::raw(&format!(
         "CLIENT:READY port={} node={}",
         session.port, session.node_id
-    );
-    use std::io::Write;
-    let _ = std::io::stdout().flush();
+    ));
 
-    let mut revoked = false;
     loop {
         tokio::select! {
             event = session.next_event() => match event {
-                Some(ClientEvent::Connected(id)) => log(&format!("client connected to {id}")),
+                Some(ClientEvent::Connected(id)) => crate::log::line(&format!("client connected to {id}")),
                 Some(ClientEvent::Disconnected(reason)) => {
-                    log(&format!("client disconnected: {reason}"));
+                    crate::log::line(&format!("client disconnected: {reason}"));
                 }
                 Some(ClientEvent::Revoked) => {
                     // Terminal state: the ControlApp must stop reconnecting and tell the operator to re-pair.
-                    println!("CLIENT:REVOKED");
-                    let _ = std::io::stdout().flush();
-                    revoked = true;
+                    crate::log::raw("CLIENT:REVOKED");
                     break;
                 }
-                Some(ClientEvent::Log(line)) => log(&line),
+                Some(ClientEvent::Log(line)) => crate::log::line(&line),
                 None => break,
             },
             _ = tokio::signal::ctrl_c() => {
-                log("ctrl-c received, shutting down");
+                crate::log::line("ctrl-c received, shutting down");
                 break;
             }
         }
     }
 
     session.shutdown().await;
-    let _ = revoked;
     Ok(())
 }
 
-fn log(message: &str) {
-    println!("[iroh] {message}");
-    use std::io::Write;
-    let _ = std::io::stdout().flush();
+/// Accepts only a 64-hex AUCTRA2 secret; anything else fails startup instead of silently weakening
+/// the local gate to a short guessable string.
+fn normalize_local_secret(value: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() != 64 || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(anyhow::anyhow!(
+            "local secret must be 64 hex characters (32 bytes), got {} characters",
+            trimmed.len()
+        ));
+    }
+    Ok(Some(trimmed.to_ascii_lowercase()))
+}
+
+/// Reads one `\n`-terminated handshake line, bounded in both length and time.
+async fn read_handshake_line(socket: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+    let read = async {
+        let mut line = Vec::with_capacity(80);
+        let mut byte = [0u8; 1];
+        loop {
+            match socket.read(&mut byte).await {
+                Ok(0) | Err(_) => return None,
+                Ok(_) => {}
+            }
+            line.push(byte[0]);
+            if byte[0] == b'\n' {
+                return Some(line);
+            }
+            if line.len() >= MAX_HANDSHAKE_BYTES {
+                return None;
+            }
+        }
+    };
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, read)
+        .await
+        .ok()
+        .flatten()
+}
+
+fn local_secret_matches(expected_secret: &str, line: &[u8]) -> bool {
+    let expected = auctra2_line(expected_secret);
+    let expected = expected.as_bytes();
+    expected.len() == line.len() && bool::from(expected.ct_eq(line))
 }
 
 pub fn is_revoked(reason: &ConnectionError) -> bool {
@@ -219,19 +255,38 @@ async fn accept_loop(
     rx: watch::Receiver<Option<Connection>>,
     events: mpsc::UnboundedSender<ClientEvent>,
     cancel: CancellationToken,
+    local_secret: Option<String>,
 ) {
+    let mut rejected_peers: std::collections::HashSet<SocketAddr> =
+        std::collections::HashSet::new();
     loop {
         let accepted = tokio::select! {
             _ = cancel.cancelled() => return,
             accepted = listener.accept() => accepted,
         };
-        let (socket, peer) = match accepted {
+        let (mut socket, peer) = match accepted {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = events.send(ClientEvent::Log(format!("local accept failed: {err}")));
                 continue;
             }
         };
+        if let Some(secret) = local_secret.as_deref() {
+            let line = read_handshake_line(&mut socket).await;
+            if !line.is_some_and(|line| local_secret_matches(secret, &line)) {
+                // One line per peer, not per attempt: a local scanner must not be able to flood the log.
+                if rejected_peers.insert(peer) {
+                    let _ = events.send(ClientEvent::Log(
+                        "[iroh-client] local peer rejected (missing or bad AUCTRA2)".to_string(),
+                    ));
+                    if rejected_peers.len() > 1024 {
+                        rejected_peers.clear();
+                    }
+                }
+                drop(socket);
+                continue;
+            }
+        }
         let rx = rx.clone();
         let events = events.clone();
         tokio::spawn(async move {

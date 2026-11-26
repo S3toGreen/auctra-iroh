@@ -200,10 +200,12 @@ async fn client_abi_relays_bytes_and_reports_revocation() {
     // Start the in-process client through the C ABI (blocking call, so off the runtime threads).
     let host_node = host_endpoint.id().to_z32();
     let client_dir_for_start = client_dir.clone();
+    let local_secret_value = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
     let (handle, port, node_id, error) = tokio::task::spawn_blocking(move || {
         let target_node = CString::new(host_node).unwrap();
         let data_dir = CString::new(client_dir_for_start.to_string_lossy().as_ref()).unwrap();
         let direct = CString::new(direct_string).unwrap();
+        let local_secret = CString::new(local_secret_value).unwrap();
         let config = AuctraIrohClientConfig {
             data_dir: data_dir.as_ptr(),
             target_node: target_node.as_ptr(),
@@ -211,6 +213,7 @@ async fn client_abi_relays_bytes_and_reports_revocation() {
             relays_csv: std::ptr::null(),
             direct_addrs_csv: direct.as_ptr(),
             services_secret: std::ptr::null(),
+            local_secret: local_secret.as_ptr(),
         };
 
         let mut port: u16 = 0;
@@ -251,8 +254,47 @@ async fn client_abi_relays_bytes_and_reports_revocation() {
         .expect("client must report the connection");
     assert_eq!(connected, host_endpoint.id().to_z32());
 
-    // Bytes round-trip through the loopback listener and the host writes the AUCTRA1 preamble.
+    // The loopback listener refuses to relay until it has seen the AUCTRA2 line.
+    // 1. No handshake at all: the socket is dropped and nothing reaches the host.
+    let mut bare = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    bare.write_all(b"hello\n").await.unwrap();
+    let mut byte = [0u8; 1];
+    let closed = tokio::time::timeout(Duration::from_secs(5), bare.read(&mut byte))
+        .await
+        .expect("the listener must close a socket without the AUCTRA2 line")
+        .unwrap_or(0);
+    assert_eq!(
+        closed, 0,
+        "a socket without AUCTRA2 must be closed, not relayed"
+    );
+    assert_eq!(
+        mock.accepts.load(Ordering::SeqCst),
+        0,
+        "an unauthenticated local peer must never reach the host"
+    );
+
+    // 2. Wrong secret: same verdict.
+    let mut wrong = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    wrong
+        .write_all(
+            b"AUCTRA2 0000000000000000000000000000000000000000000000000000000000000000\nhello",
+        )
+        .await
+        .unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), wrong.read(&mut byte))
+        .await
+        .expect("the listener must close a socket with a bad AUCTRA2 line")
+        .unwrap_or(0);
+    assert_eq!(closed, 0, "a bad AUCTRA2 secret must close the socket");
+    assert_eq!(mock.accepts.load(Ordering::SeqCst), 0);
+
+    // 3. The exact line: bytes round-trip through the loopback listener and the host writes the
+    // AUCTRA1 preamble.
     let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    socket
+        .write_all(b"AUCTRA2 11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff\n")
+        .await
+        .unwrap();
     socket.write_all(b"hello").await.unwrap();
     let mut buf = [0u8; 5];
     tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut buf))

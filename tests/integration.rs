@@ -425,6 +425,80 @@ async fn pairing_window_enrolls_multiple_devices_until_cancelled() {
     let _ = std::fs::remove_dir_all(&third_dir);
 }
 
+/// Invariant 4: a remote start must not void the window the console opened; only an explicit force
+/// (the console's own verb) replaces it, and a replacement invalidates the previous code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pairing_start_does_not_replace_without_force() {
+    let mock = start_mock(MockMode::Echo).await;
+    let harness = start_harness(mock.addr).await;
+    let offer = start_pairing(&harness, 900, 3).await;
+    let code = offer["code"].as_str().unwrap().to_string();
+
+    let retry = http(
+        harness.control,
+        "POST",
+        "/pairing/start",
+        Some(SECRET_HEX),
+        Some("{\"ttlSecs\":900,\"maxAttempts\":3}"),
+    )
+    .await;
+    assert_eq!(retry.status, 200, "body={}", retry.body);
+    let retry: serde_json::Value = serde_json::from_str(&retry.body).unwrap();
+    assert_eq!(retry["open"], true);
+    assert_eq!(retry["codeUnavailable"], true);
+    assert!(
+        retry.get("code").is_none(),
+        "a non-forced start must not mint a code"
+    );
+
+    // The operator's code still redeems after the refused replacement.
+    let dir = client_dir();
+    let client = client_endpoint(&dir).await;
+    assert_eq!(
+        pair_attempt(&client, &harness.host_addr, &code)
+            .await
+            .expect("the original code must stay valid"),
+        format!("OK {}", harness.endpoint.id().to_z32())
+    );
+
+    // Force replaces the window: the previous code is void, the replacement enrols.
+    let forced = http(
+        harness.control,
+        "POST",
+        "/pairing/start",
+        Some(SECRET_HEX),
+        Some("{\"ttlSecs\":900,\"maxAttempts\":3,\"force\":true}"),
+    )
+    .await;
+    assert_eq!(forced.status, 200, "body={}", forced.body);
+    let forced: serde_json::Value = serde_json::from_str(&forced.body).unwrap();
+    let replacement = forced["code"]
+        .as_str()
+        .expect("forced start returns a code")
+        .to_string();
+    assert_ne!(replacement, code);
+
+    let second_dir = client_dir();
+    let stale = client_endpoint(&second_dir).await;
+    let stale_reply = pair_attempt(&stale, &harness.host_addr, &code).await;
+    assert!(
+        !stale_reply
+            .as_deref()
+            .is_ok_and(|reply| reply.starts_with("OK ")),
+        "the replaced code must be void, got {stale_reply:?}"
+    );
+    assert!(!allowlist_file(&harness).contains(&stale.id().to_z32()));
+    assert!(
+        pair_attempt(&stale, &harness.host_addr, &replacement)
+            .await
+            .is_ok_and(|reply| reply.starts_with("OK ")),
+        "the replacement code must enrol"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&second_dir);
+}
+
 /// Invariant 4: three wrong codes lock the window; an old window expires.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pairing_three_strikes_and_expiry() {

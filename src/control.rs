@@ -29,6 +29,9 @@ struct StartBody {
     ttl_secs: Option<u64>,
     #[serde(rename = "maxAttempts")]
     max_attempts: Option<u32>,
+    /// Replace an already-open window. Only the host console sets this; a paired admin device that
+    /// opened a second window would otherwise void the code the operator is reading off the console.
+    force: bool,
 }
 
 pub async fn serve(state: Arc<HostState>, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
@@ -124,29 +127,45 @@ async fn start_pairing(State(state): State<Arc<HostState>>, body: Bytes) -> Resp
     let ttl = request.ttl_secs.unwrap_or(900).clamp(10, 1800);
     let max_attempts = request.max_attempts.unwrap_or(3).clamp(1, 10);
 
-    let code = generate_code();
-    let digest = Sha256::digest(code.as_bytes());
-    let mut hash = [0u8; 32];
-    hash.copy_from_slice(digest.as_slice());
-
     {
         let mut guard = state.offer.lock().await;
+        let now = Instant::now();
+        if !request.force
+            && let Some(existing) = guard.as_ref()
+            && now < existing.expires_at
+        {
+            let expires = unix_now() + existing.expires_at.saturating_duration_since(now).as_secs();
+            return Json(json!({
+                "open": true,
+                "codeUnavailable": true,
+                "expiresAtUnix": expires,
+                "attemptsLeft": existing.attempts_left,
+            }))
+            .into_response();
+        }
+
+        let code = generate_code();
+        let digest = Sha256::digest(code.as_bytes());
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(digest.as_slice());
+
         *guard = Some(Offer {
             code_hash: hash,
             expires_at: Instant::now() + Duration::from_secs(ttl),
             attempts_left: max_attempts,
-            max_attempts,
             paired: 0,
         });
+
+        drop(guard);
+        println!("[iroh] pairing window opened ttl={ttl}s attempts={max_attempts}");
+        let direct: Vec<String> = state.direct.iter().map(ToString::to_string).collect();
+        Json(json!({
+            "code": code,
+            "expiresAtUnix": unix_now() + ttl,
+            "direct": direct,
+        }))
+        .into_response()
     }
-    println!("[iroh] pairing window opened ttl={ttl}s attempts={max_attempts}");
-    let direct: Vec<String> = state.direct.iter().map(ToString::to_string).collect();
-    Json(json!({
-        "code": code,
-        "expiresAtUnix": unix_now() + ttl,
-        "direct": direct,
-    }))
-    .into_response()
 }
 
 async fn cancel_pairing(State(state): State<Arc<HostState>>) -> Json<Value> {

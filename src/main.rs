@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use auctra_iroh::{ClientArgs, HostArgs, PairArgs, run_client, run_host, run_pair};
+use auctra_iroh::{ClientConfig, HostArgs, PairArgs, run_client, run_host, run_pair};
 
 /// Reads a secret from the environment first: unlike argv, `/proc/<pid>/environ` is not readable by
 /// other users.
@@ -64,6 +64,10 @@ enum Command {
         /// iroh-services project API secret (defaults to IROH_SERVICES_API_SECRET).
         #[arg(long)]
         iroh_services_secret: Option<String>,
+        /// AUCTRA2 secret (64 hex chars) the loopback listener demands before relaying. Prefer
+        /// AUCTRAFLOW_LOCAL_SECRET; without any, the loopback port is an open local relay.
+        #[arg(long)]
+        local_secret: Option<String>,
         /// Dial through the relay only: no direct IP path is used.
         #[arg(long)]
         relay_only: bool,
@@ -128,14 +132,16 @@ async fn main() {
             relays,
             direct,
             iroh_services_secret,
+            local_secret,
             relay_only,
-        } => run_client(ClientArgs {
+        } => run_client(ClientConfig {
             data_dir,
             target_node,
             listen,
             relays,
             direct,
             services_secret: iroh_services_secret,
+            local_secret: env_or_arg("AUCTRAFLOW_LOCAL_SECRET", local_secret),
             relay_only,
         })
         .await

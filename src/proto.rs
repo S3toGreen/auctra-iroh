@@ -4,8 +4,22 @@ use iroh::EndpointId;
 
 /// Ordered-stream RPC: byte stream relayed onto Master's remote (Port A) listener.
 pub const ALPN_RPC: &[u8] = b"/auctra/rpc/1";
+
 /// One-time pairing exchange.
 pub const ALPN_PAIR: &[u8] = b"/auctra/pair/1";
+
+/// Local handshake line a client's loopback listener requires before relaying a socket.
+///
+/// The client listener is otherwise an unauthenticated bridge into Master's admin plane: anything
+/// that finds the port would get the host's admin preamble. The in-process ControlApp transport
+/// generates a fresh secret per session; the gRPC channel sends this line before the HTTP/2
+/// preface, and the client drops the socket when the line is missing or wrong.
+pub const AUCTRA2: &str = "AUCTRA2";
+
+/// The exact line (newline included) the client listener expects.
+pub fn auctra2_line(secret_hex: &str) -> String {
+    format!("{AUCTRA2} {secret_hex}\n")
+}
 
 /// Close codes used on the app layer (QUIC application error codes).
 pub const CLOSE_PAIRING_CLOSED: u32 = 0x50;

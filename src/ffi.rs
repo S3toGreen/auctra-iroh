@@ -46,6 +46,10 @@ pub struct AuctraIrohClientConfig {
     pub direct_addrs_csv: *const c_char,
     /// iroh-services project API secret, or null for the `IROH_SERVICES_API_SECRET` environment.
     pub services_secret: *const c_char,
+    /// AUCTRA2 secret (64 hex chars) the loopback listener demands before relaying, or null to
+    /// leave it open. ControlApp always sets one: without it the listener is an unauthenticated
+    /// bridge into Master's admin plane.
+    pub local_secret: *const c_char,
 }
 
 /// Opaque session handle.
@@ -77,26 +81,13 @@ pub unsafe extern "C" fn auctra_iroh_start_client(
         let data_dir = unsafe { required_string(config.data_dir, "data_dir") }?;
         let target_node = unsafe { required_string(config.target_node, "target_node") }?;
         let relays = unsafe { optional_string(config.relays_csv) }
-            .map(|value| {
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|part| !part.is_empty())
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
+            .map(|value| crate::net::split_csv(&value))
             .unwrap_or_default();
         let direct = unsafe { optional_string(config.direct_addrs_csv) }
-            .map(|value| {
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|part| !part.is_empty())
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
+            .map(|value| crate::net::split_csv(&value))
             .unwrap_or_default();
         let services_secret = unsafe { optional_string(config.services_secret) };
+        let local_secret = unsafe { optional_string(config.local_secret) };
         let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), config.listen_port);
 
         Ok(ClientConfig {
@@ -106,6 +97,7 @@ pub unsafe extern "C" fn auctra_iroh_start_client(
             relays,
             direct,
             services_secret,
+            local_secret,
             relay_only: false,
         })
     });
@@ -297,14 +289,7 @@ pub unsafe extern "C" fn auctra_iroh_pair(
         let data_dir =
             unsafe { required_string(data_dir, "data_dir") }.map_err(|message| (2, message))?;
         let relays = unsafe { optional_string(relays_csv) }
-            .map(|value| {
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|part| !part.is_empty())
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
+            .map(|value| crate::net::split_csv(&value))
             .unwrap_or_default();
         let services_secret = unsafe { optional_string(services_secret) };
         let timeout = Duration::from_millis(u64::from(timeout_ms.clamp(1_000, 120_000)));
