@@ -48,7 +48,6 @@ pub struct Offer {
     pub code_hash: [u8; 32],
     pub expires_at: Instant,
     pub attempts_left: u32,
-    pub max_attempts: u32,
     /// Devices enrolled through this window so far (shown by the console).
     pub paired: u32,
 }
@@ -102,9 +101,7 @@ pub fn prepare_host(endpoint: &iroh::Endpoint, config: HostConfig) -> Result<Arc
     let relays: Vec<String> = config
         .relays
         .iter()
-        .flat_map(|value| value.split(','))
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+        .flat_map(|value| crate::net::split_csv(value))
         .collect();
     Ok(Arc::new(HostState {
         master_id: endpoint.id(),
@@ -130,7 +127,7 @@ pub async fn run_accept_loop(endpoint: iroh::Endpoint, state: Arc<HostState>) {
         let state = state.clone();
         tokio::spawn(async move {
             if let Err(err) = handle_incoming(incoming, state).await {
-                log(&format!("connection error: {err:#}"));
+                crate::log::line(&format!("connection error: {err:#}"));
             }
         });
     }
@@ -154,14 +151,16 @@ pub async fn run_host(args: HostArgs) -> Result<()> {
     )
     .await?;
     if args.relay_only {
-        log("relay-only: every IP transport removed, direct addresses are not advertised");
+        crate::log::line(
+            "relay-only: every IP transport removed, direct addresses are not advertised",
+        );
     }
 
     if services.is_some() {
-        log("using the iroh-services preset (project access token on the relay map)");
+        crate::log::line("using the iroh-services preset (project access token on the relay map)");
         let online =
             tokio::time::timeout(std::time::Duration::from_secs(20), endpoint.online()).await;
-        log(&format!(
+        crate::log::line(&format!(
             "relay authorization: {}",
             if online.is_ok() {
                 "connected"
@@ -187,7 +186,7 @@ pub async fn run_host(args: HostArgs) -> Result<()> {
         .with_context(|| format!("binding control ipc {}", args.control_listen))?;
     let control_task = tokio::spawn(control::serve(state.clone(), listener));
 
-    log(&format!(
+    crate::log::line(&format!(
         "listening node={} target={} relays={}",
         state.master_id.to_z32(),
         args.target,
@@ -198,7 +197,7 @@ pub async fn run_host(args: HostArgs) -> Result<()> {
         }
     ));
     let direct: Vec<String> = state.direct.iter().map(ToString::to_string).collect();
-    println!(
+    crate::log::raw(&format!(
         "HOST:READY node={}{}",
         state.master_id.to_z32(),
         if direct.is_empty() {
@@ -206,13 +205,11 @@ pub async fn run_host(args: HostArgs) -> Result<()> {
         } else {
             format!(" direct={}", direct.join(","))
         }
-    );
-    use std::io::Write;
-    let _ = std::io::stdout().flush();
+    ));
 
     tokio::select! {
         _ = run_accept_loop(endpoint.clone(), state) => {}
-        _ = tokio::signal::ctrl_c() => log("ctrl-c received, shutting down"),
+        _ = tokio::signal::ctrl_c() => crate::log::line("ctrl-c received, shutting down"),
     }
 
     control_task.abort();
@@ -220,36 +217,30 @@ pub async fn run_host(args: HostArgs) -> Result<()> {
     Ok(())
 }
 
-fn log(message: &str) {
-    println!("[iroh] {message}");
-    use std::io::Write;
-    let _ = std::io::stdout().flush();
-}
-
 async fn handle_incoming(incoming: Incoming, state: Arc<HostState>) -> Result<()> {
     let mut accepting = match incoming.accept() {
         Ok(accepting) => accepting,
         Err(err) => {
-            log(&format!("handshake refused: {err}"));
+            crate::log::line(&format!("handshake refused: {err}"));
             return Ok(());
         }
     };
     let alpn = match accepting.alpn().await {
         Ok(alpn) => alpn,
         Err(err) => {
-            log(&format!("alpn negotiation failed: {err}"));
+            crate::log::line(&format!("alpn negotiation failed: {err}"));
             return Ok(());
         }
     };
     let conn = match accepting.await {
         Ok(conn) => conn,
         Err(err) => {
-            log(&format!("handshake failed: {err}"));
+            crate::log::line(&format!("handshake failed: {err}"));
             return Ok(());
         }
     };
     let peer = conn.remote_id();
-    log(&format!(
+    crate::log::line(&format!(
         "peer {} alpn={} paths: {}",
         peer.to_z32(),
         String::from_utf8_lossy(&alpn),
@@ -259,7 +250,7 @@ async fn handle_incoming(incoming: Incoming, state: Arc<HostState>) -> Result<()
 
     if alpn == ALPN_PAIR {
         if let Err(err) = handle_pair(conn.clone(), state.clone()).await {
-            log(&format!("pairing failed for {}: {err:#}", peer.to_z32()));
+            crate::log::line(&format!("pairing failed for {}: {err:#}", peer.to_z32()));
         }
         return Ok(());
     }
@@ -311,7 +302,7 @@ async fn redeem(state: &HostState, code: &str) -> Redeem {
 
 async fn handle_pair(conn: Connection, state: Arc<HostState>) -> Result<()> {
     if state.offer.lock().await.is_none() {
-        log(&format!(
+        crate::log::line(&format!(
             "refused pairing from {}: window closed",
             conn.remote_id().to_z32()
         ));
@@ -355,7 +346,7 @@ async fn handle_pair(conn: Connection, state: Arc<HostState>) -> Result<()> {
     let reply = match redeem(&state, code).await {
         Redeem::Granted(count) => {
             state.allowlist.insert(peer)?;
-            log(&format!(
+            crate::log::line(&format!(
                 "paired device {} (window still open, {count} enrolled)",
                 peer.to_z32()
             ));
@@ -366,15 +357,15 @@ async fn handle_pair(conn: Connection, state: Arc<HostState>) -> Result<()> {
             return Ok(());
         }
         Redeem::Expired => {
-            log(&format!("refused pairing from {}: expired", peer.to_z32()));
+            crate::log::line(&format!("refused pairing from {}: expired", peer.to_z32()));
             "ERR expired\n".to_string()
         }
         Redeem::Locked => {
-            log(&format!("refused pairing from {}: locked", peer.to_z32()));
+            crate::log::line(&format!("refused pairing from {}: locked", peer.to_z32()));
             "ERR locked\n".to_string()
         }
         Redeem::Wrong(left) => {
-            log(&format!(
+            crate::log::line(&format!(
                 "refused pairing from {}: wrong code ({left} attempts left)",
                 peer.to_z32()
             ));
@@ -393,7 +384,7 @@ async fn handle_rpc(conn: Connection, state: Arc<HostState>) -> Result<()> {
     let peer = conn.remote_id();
     // Invariant: no byte is relayed, and no TCP socket is opened, before this check passes.
     if !state.allowlist.contains(&peer) {
-        log(&format!("refused rpc from {}: unauthorized", peer.to_z32()));
+        crate::log::line(&format!("refused rpc from {}: unauthorized", peer.to_z32()));
         relay::close(&conn, CLOSE_UNAUTHORIZED, "unauthorized");
         return Ok(());
     }
@@ -423,7 +414,7 @@ async fn handle_rpc(conn: Connection, state: Arc<HostState>) -> Result<()> {
             Err(_) => break,
         };
         streams += 1;
-        log(&format!(
+        crate::log::line(&format!(
             "relaying stream #{streams} from {}",
             peer.to_z32()
         ));
@@ -432,7 +423,7 @@ async fn handle_rpc(conn: Connection, state: Arc<HostState>) -> Result<()> {
         tokio::spawn(async move {
             if let Err(err) = relay::relay_stream(send, recv, target, Some(&preamble), &token).await
             {
-                log(&format!("stream ended: {err:#}"));
+                crate::log::line(&format!("stream ended: {err:#}"));
             }
         });
     }
@@ -446,7 +437,7 @@ async fn handle_rpc(conn: Connection, state: Arc<HostState>) -> Result<()> {
             }
         }
     }
-    log(&format!("connection closed for {}", peer.to_z32()));
+    crate::log::line(&format!("connection closed for {}", peer.to_z32()));
     Ok(())
 }
 
@@ -462,7 +453,7 @@ pub async fn revoke(state: &HostState, peer: EndpointId) -> Result<bool> {
         relay::close(&entry.conn, CLOSE_REVOKED, "revoked");
     }
     if removed {
-        log(&format!("revoked device {}", peer.to_z32()));
+        crate::log::line(&format!("revoked device {}", peer.to_z32()));
     }
     Ok(removed)
 }

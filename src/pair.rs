@@ -66,18 +66,14 @@ pub async fn run_pair(args: PairArgs) -> Result<i32> {
     .await
     {
         Ok(outcome) => {
-            println!(
+            crate::log::raw(&format!(
                 "PAIR:OK {{\"masterId\":\"{}\",\"paired\":true}}",
                 outcome.master_id
-            );
-            use std::io::Write;
-            let _ = std::io::stdout().flush();
+            ));
             Ok(0)
         }
         Err(failure) => {
-            println!("PAIR:FAIL {}", failure.reason);
-            use std::io::Write;
-            let _ = std::io::stdout().flush();
+            crate::log::raw(&format!("PAIR:FAIL {}", failure.reason));
             Ok(1)
         }
     }
@@ -165,7 +161,6 @@ pub async fn redeem_with_policy(
         tokio::io::AsyncWriteExt::write_all(&mut send, line.as_bytes()).await?;
         let _ = send.finish();
         let reply = relay::read_line(&mut recv, 256, Duration::from_secs(15)).await?;
-        let _ = conn.close_reason();
         Ok::<String, anyhow::Error>(reply)
     })
     .await;

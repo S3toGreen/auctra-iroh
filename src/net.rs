@@ -22,15 +22,21 @@ pub fn services_secret(explicit: Option<&str>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Splits a comma-separated argument value: trims each part and drops empties.
+pub fn split_csv(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Parses a comma-separated relay list. Empty means "use the n0 default relays".
 pub fn parse_relays(values: &[String]) -> Result<Vec<RelayUrl>> {
     let mut urls = Vec::new();
     for value in values {
-        for part in value.split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
+        for part in split_csv(value) {
             let url: RelayUrl = part
                 .parse()
                 .with_context(|| format!("invalid relay url {part}"))?;
@@ -38,14 +44,6 @@ pub fn parse_relays(values: &[String]) -> Result<Vec<RelayUrl>> {
         }
     }
     Ok(urls)
-}
-
-pub fn relay_mode(urls: &[RelayUrl]) -> RelayMode {
-    if urls.is_empty() {
-        RelayMode::Default
-    } else {
-        RelayMode::custom(urls.iter().cloned())
-    }
 }
 
 /// Builds the production endpoint.
@@ -60,15 +58,7 @@ pub fn relay_mode(urls: &[RelayUrl]) -> RelayMode {
 ///    address lookup is needed and none is configured.
 /// 3. **Nothing**: `presets::N0`, i.e. the public n0 relays plus the DNS/pkarr lookup without which
 ///    a bare `pair://<node>` URI cannot be resolved at all.
-pub async fn build_endpoint(
-    secret: SecretKey,
-    alpns: Vec<Vec<u8>>,
-    relays: &[RelayUrl],
-    services_secret: Option<&str>,
-) -> Result<Endpoint> {
-    build_endpoint_with_policy(secret, alpns, relays, services_secret, false).await
-}
-
+///
 /// `relay_only` removes every IP transport, so the endpoint can reach peers exclusively through the
 /// relay. Used to prove the relay path (and by operators behind a UDP policy that forbids direct
 /// peer traffic); with it, advertising direct addresses would be a lie, so the host publishes none.
