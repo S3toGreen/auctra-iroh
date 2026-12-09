@@ -158,8 +158,11 @@ pub fn spawn_path_watcher(conn: iroh::endpoint::Connection, tag: &'static str) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut last = String::new();
-        let mut last_kind = String::new();
+        // Seed from the connection: the caller prints this same summary when it connects, so an
+        // empty seed reprinted the whole line on the first tick, two seconds later. Seeded, the
+        // first line this watcher prints is a real change (an upgrade) or the heartbeat.
+        let mut last = summarize_paths(&conn);
+        let mut last_kind = selected_kind(&conn);
         let mut last_log = std::time::Instant::now();
         loop {
             tokio::select! {
@@ -173,15 +176,9 @@ pub fn spawn_path_watcher(conn: iroh::endpoint::Connection, tag: &'static str) {
                         continue;
                     }
                     let kind = selected_kind(&conn);
-                    let upgraded = !last.is_empty() && kind != last_kind;
-                    if last.is_empty() || upgraded || last_log.elapsed() >= HEARTBEAT {
-                        let label = if last.is_empty() {
-                            "paths"
-                        } else if upgraded {
-                            "paths changed"
-                        } else {
-                            "paths"
-                        };
+                    let upgraded = kind != last_kind;
+                    if upgraded || last_log.elapsed() >= HEARTBEAT {
+                        let label = if upgraded { "paths changed" } else { "paths" };
                         println!("[iroh] {tag} {label}: {summary}");
                         last_log = std::time::Instant::now();
                     }
