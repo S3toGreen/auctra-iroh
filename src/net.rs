@@ -151,6 +151,17 @@ pub fn summarize_paths(conn: &iroh::endpoint::Connection) -> String {
 /// A peer that starts on the relay and is upgraded keeps both paths open, so the transition is the
 /// interesting event; per-path byte counters are printed with it.
 pub fn spawn_path_watcher(conn: iroh::endpoint::Connection, tag: &'static str) {
+    spawn_path_watcher_with(conn, tag, |msg| {
+        println!("{msg}");
+    });
+}
+
+/// As [`spawn_path_watcher`], but routes formatted path lines through `on_log` instead of stdout.
+pub fn spawn_path_watcher_with(
+    conn: iroh::endpoint::Connection,
+    tag: &'static str,
+    on_log: impl Fn(String) + Send + 'static,
+) {
     /// A relay→direct upgrade changes the selected path; byte counters move continuously, so those
     /// are reported on a slow heartbeat instead of every tick.
     const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -167,7 +178,7 @@ pub fn spawn_path_watcher(conn: iroh::endpoint::Connection, tag: &'static str) {
         loop {
             tokio::select! {
                 _ = conn.closed() => {
-                    println!("[iroh] {tag} closed; last paths: {last}");
+                    on_log(format!("[iroh] {tag} closed; last paths: {last}"));
                     break;
                 }
                 _ = ticker.tick() => {
@@ -179,7 +190,7 @@ pub fn spawn_path_watcher(conn: iroh::endpoint::Connection, tag: &'static str) {
                     let upgraded = kind != last_kind;
                     if upgraded || last_log.elapsed() >= HEARTBEAT {
                         let label = if upgraded { "paths changed" } else { "paths" };
-                        println!("[iroh] {tag} {label}: {summary}");
+                        on_log(format!("[iroh] {tag} {label}: {summary}"));
                         last_log = std::time::Instant::now();
                     }
                     last = summary;
@@ -220,6 +231,7 @@ pub fn parse_direct(values: &[String]) -> Result<Vec<std::net::SocketAddr>> {
 
 /// Addresses a peer can dial directly, without a relay: loopback first, then each non-loopback IPv4
 /// interface carrying the endpoint's bound UDP port. Only unicast, routable addresses are listed.
+#[cfg(feature = "host")]
 pub fn direct_addresses(endpoint: &Endpoint) -> Vec<std::net::SocketAddr> {
     use std::collections::HashSet;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};

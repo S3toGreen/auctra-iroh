@@ -28,6 +28,8 @@ pub struct PairArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairOutcome {
     pub master_id: String,
+    pub relays: Vec<String>,
+    pub direct: Vec<String>,
 }
 
 /// Why pairing failed, as the operator-facing reason (`invalid`, `expired`, `locked`,
@@ -169,6 +171,8 @@ pub async fn redeem_with_policy(
         Ok(Ok(reply)) => match reply.strip_prefix("OK ") {
             Some(master_id) => Ok(PairOutcome {
                 master_id: master_id.trim().to_string(),
+                relays: relay_values,
+                direct: invitation.direct,
             }),
             None => {
                 let reason = reply
@@ -187,14 +191,14 @@ pub async fn redeem_with_policy(
     result
 }
 
-struct Invitation {
-    node: String,
-    code: Option<String>,
-    relays: Vec<String>,
-    direct: Vec<String>,
+pub struct Invitation {
+    pub node: String,
+    pub code: Option<String>,
+    pub relays: Vec<String>,
+    pub direct: Vec<String>,
 }
 
-fn parse_invitation(raw: &str) -> Result<Invitation> {
+pub fn parse_invitation(raw: &str) -> Result<Invitation> {
     let trimmed = raw.trim();
     let trimmed = trimmed.strip_prefix("PAIRING:").unwrap_or(trimmed);
     let rest = trimmed

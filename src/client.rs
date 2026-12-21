@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use iroh::endpoint::{ApplicationClose, Connection, ConnectionError};
+pub use iroh::endpoint::{RecvStream as RecvStreamReexport, SendStream as SendStreamReexport};
 use iroh::{Endpoint, EndpointId, SecretKey};
 use subtle::ConstantTimeEq;
 use tokio::io::AsyncReadExt;
@@ -55,14 +56,16 @@ pub enum ClientEvent {
     Log(String),
 }
 
-/// A running client session: a bound loopback listener plus the supervised QUIC link.
+/// A running client session: optional bound loopback listener plus the supervised QUIC link.
 ///
-/// Dropping the session without [`ClientSession::shutdown`] leaves the tasks running until the
-/// runtime stops, so callers always shut down explicitly.
+/// Prefer [`ClientSession::shutdown`] for an orderly QUIC close. Dropping the session still
+/// cancels and aborts its supervisor tasks so a reconnect with the same identity key cannot race
+/// a leaked endpoint.
 pub struct ClientSession {
     pub port: u16,
     pub node_id: String,
     endpoint: Endpoint,
+    conn_rx: watch::Receiver<Option<Connection>>,
     cancel: CancellationToken,
     events: mpsc::UnboundedReceiver<ClientEvent>,
     tasks: Vec<JoinHandle<()>>,
@@ -127,7 +130,7 @@ impl ClientSession {
         ));
         let acceptor = tokio::spawn(accept_loop(
             listener,
-            rx,
+            rx.clone(),
             events.clone(),
             cancel.clone(),
             local_secret,
@@ -137,10 +140,82 @@ impl ClientSession {
             port,
             node_id,
             endpoint,
+            conn_rx: rx,
             cancel,
             events: receiver,
             tasks: vec![supervisor, acceptor],
         })
+    }
+
+    /// Starts a direct-stream client session with NO loopback TCP listener and no AUCTRA2 relay.
+    ///
+    /// Intended for embedded Rust and mobile clients that open bidirectional QUIC streams directly
+    /// via [`ClientSession::open_bi`]. `port` is always `0`.
+    pub async fn start_direct(config: ClientConfig) -> Result<ClientSession> {
+        let target: EndpointId = EndpointId::from_z32(config.target_node.trim())
+            .map_err(|err| anyhow::anyhow!("invalid target node id: {err}"))?;
+        std::fs::create_dir_all(&config.data_dir)
+            .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
+        let key: SecretKey = load_or_generate_key(&config.data_dir, "client.key")?;
+        let relays = net::parse_relays(&config.relays)?;
+        let direct = net::parse_direct(&config.direct)?;
+        let services = net::services_secret(config.services_secret.as_deref());
+        let endpoint = net::build_endpoint_with_policy(
+            key,
+            vec![ALPN_RPC.to_vec()],
+            &relays,
+            services.as_deref(),
+            config.relay_only,
+        )
+        .await?;
+        let node_id = endpoint.id().to_z32();
+        let remote = net::endpoint_addr(target, &relays, &direct);
+
+        let (events, receiver) = mpsc::unbounded_channel();
+        if !direct.is_empty() {
+            let _ = events.send(ClientEvent::Log(format!(
+                "using {} direct address(es): {}",
+                direct.len(),
+                direct
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )));
+        }
+        let cancel = CancellationToken::new();
+
+        let (tx, rx) = watch::channel::<Option<Connection>>(None);
+        let supervisor = tokio::spawn(supervise(
+            endpoint.clone(),
+            remote,
+            tx,
+            events.clone(),
+            cancel.clone(),
+        ));
+
+        Ok(ClientSession {
+            port: 0,
+            node_id,
+            endpoint,
+            conn_rx: rx,
+            cancel,
+            events: receiver,
+            tasks: vec![supervisor],
+        })
+    }
+
+    /// Waits for an active QUIC connection and opens a bidirectional stream directly onto it.
+    pub async fn open_bi(
+        &self,
+    ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+        let connection = wait_for_connection(self.conn_rx.clone())
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no active iroh link within {CONNECT_WAIT:?}"))?;
+        connection
+            .open_bi()
+            .await
+            .context("opening QUIC bidirectional stream")
     }
 
     /// Next event, or `None` once every producer has gone away.
@@ -149,15 +224,25 @@ impl ClientSession {
     }
 
     /// Stops the session (listener, connections, endpoint) and waits for its tasks.
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         self.cancel.cancel();
         self.endpoint.close().await;
-        for task in self.tasks {
+        for task in self.tasks.drain(..) {
             let _ = task.await;
         }
     }
 }
 
+impl Drop for ClientSession {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(feature = "host")]
 pub async fn run_client(config: ClientConfig) -> Result<()> {
     let mut session = ClientSession::start(config).await?;
 
@@ -357,7 +442,10 @@ async fn supervise(
                     "paths: {}",
                     net::summarize_paths(&conn)
                 )));
-                net::spawn_path_watcher(conn.clone(), "client");
+                let log_tx = events.clone();
+                net::spawn_path_watcher_with(conn.clone(), "client", move |line| {
+                    let _ = log_tx.send(ClientEvent::Log(line));
+                });
                 tx.send_replace(Some(conn.clone()));
                 let reason = conn.closed().await;
                 tx.send_replace(None);
@@ -408,5 +496,127 @@ mod tests {
             reason: b"unauthorized".to_vec().into(),
         });
         assert!(!is_revoked(&unauthorized));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_direct_opens_bi_without_loopback_listener() {
+        let dir = std::env::temp_dir().join(format!(
+            "auctra-iroh-direct-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server_key = SecretKey::generate();
+        let server_ep = net::build_endpoint_with(
+            server_key,
+            vec![ALPN_RPC.to_vec()],
+            iroh::RelayMode::Disabled,
+        )
+        .await
+        .unwrap();
+        let server_node = server_ep.id().to_z32();
+        let server_port = server_ep
+            .bound_sockets()
+            .first()
+            .expect("bound socket")
+            .port();
+        let direct = format!("127.0.0.1:{server_port}");
+
+        let server_task = tokio::spawn(async move {
+            let incoming = server_ep.accept().await.unwrap();
+            let conn = incoming.accept().unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let mut buf = [0u8; 4];
+            recv.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"PING");
+            send.write_all(b"PONG").await.unwrap();
+            send.finish().unwrap();
+            let _ = conn.closed().await;
+        });
+
+        let session = ClientSession::start_direct(ClientConfig {
+            data_dir: dir.clone(),
+            target_node: server_node,
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            relays: Vec::new(),
+            direct: vec![direct],
+            services_secret: None,
+            local_secret: None,
+            relay_only: false,
+        })
+        .await
+        .unwrap();
+        assert_eq!(session.port, 0);
+
+        let (mut send, mut recv) = session.open_bi().await.unwrap();
+        send.write_all(b"PING").await.unwrap();
+        send.finish().unwrap();
+        let mut reply = [0u8; 4];
+        recv.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"PONG");
+
+        session.shutdown().await;
+        let _ = server_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_session_without_shutdown_cancels_and_aborts_supervisor_tasks() {
+        let dir = std::env::temp_dir().join(format!(
+            "auctra-iroh-drop-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server_key = SecretKey::generate();
+        let server_ep = net::build_endpoint_with(
+            server_key,
+            vec![ALPN_RPC.to_vec()],
+            iroh::RelayMode::Disabled,
+        )
+        .await
+        .unwrap();
+        let server_port = server_ep
+            .bound_sockets()
+            .first()
+            .expect("bound socket")
+            .port();
+
+        let session = ClientSession::start_direct(ClientConfig {
+            data_dir: dir.clone(),
+            target_node: server_ep.id().to_z32(),
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            relays: Vec::new(),
+            direct: vec![format!("127.0.0.1:{server_port}")],
+            services_secret: None,
+            local_secret: None,
+            relay_only: false,
+        })
+        .await
+        .unwrap();
+        let cancel = session.cancel.clone();
+        let handles: Vec<_> = session
+            .tasks
+            .iter()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .collect();
+        assert!(!handles.is_empty());
+        assert!(!cancel.is_cancelled());
+
+        drop(session);
+
+        assert!(
+            cancel.is_cancelled(),
+            "Drop must cancel the supervisor token"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for handle in handles {
+            assert!(
+                handle.is_finished(),
+                "Drop without shutdown leaked a supervisor task"
+            );
+        }
+        server_ep.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
