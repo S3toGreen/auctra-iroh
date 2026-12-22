@@ -2,6 +2,9 @@
 
 use iroh::EndpointId;
 
+/// Wire protocol version shared by the client SDK and the host sidecar.
+pub const PROTOCOL_VERSION: &str = "auctra/1";
+
 /// Ordered-stream RPC: byte stream relayed onto Master's remote (Port A) listener.
 pub const ALPN_RPC: &[u8] = b"/auctra/rpc/1";
 

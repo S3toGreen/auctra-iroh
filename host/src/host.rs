@@ -15,14 +15,16 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::allowlist::Allowlist;
-use crate::control;
-use crate::keys::load_or_generate_key;
-use crate::net;
-use crate::proto::{
+use auctra_iroh::keys::load_or_generate_key;
+use auctra_iroh::net;
+use auctra_iroh::proto::{
     ALPN_PAIR, ALPN_RPC, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED, CLOSE_UNAUTHORIZED, auctra1_line,
 };
-use crate::relay;
+use auctra_iroh::relay;
+
+use crate::allowlist::Allowlist;
+use crate::control;
+use crate::direct::direct_addresses;
 
 /// Maximum accepted length of the pairing request line.
 const PAIR_LINE_MAX: usize = 256;
@@ -101,7 +103,7 @@ pub fn prepare_host(endpoint: &iroh::Endpoint, config: HostConfig) -> Result<Arc
     let relays: Vec<String> = config
         .relays
         .iter()
-        .flat_map(|value| crate::net::split_csv(value))
+        .flat_map(|value| net::split_csv(value))
         .collect();
     Ok(Arc::new(HostState {
         master_id: endpoint.id(),
@@ -115,7 +117,7 @@ pub fn prepare_host(endpoint: &iroh::Endpoint, config: HostConfig) -> Result<Arc
         direct: if config.relay_only {
             Vec::new()
         } else {
-            net::direct_addresses(endpoint)
+            direct_addresses(endpoint)
         },
     }))
 }
@@ -127,7 +129,7 @@ pub async fn run_accept_loop(endpoint: iroh::Endpoint, state: Arc<HostState>) {
         let state = state.clone();
         tokio::spawn(async move {
             if let Err(err) = handle_incoming(incoming, state).await {
-                crate::log::line(&format!("connection error: {err:#}"));
+                auctra_iroh::log::line(&format!("connection error: {err:#}"));
             }
         });
     }
@@ -151,16 +153,18 @@ pub async fn run_host(args: HostArgs) -> Result<()> {
     )
     .await?;
     if args.relay_only {
-        crate::log::line(
+        auctra_iroh::log::line(
             "relay-only: every IP transport removed, direct addresses are not advertised",
         );
     }
 
     if services.is_some() {
-        crate::log::line("using the iroh-services preset (project access token on the relay map)");
+        auctra_iroh::log::line(
+            "using the iroh-services preset (project access token on the relay map)",
+        );
         let online =
             tokio::time::timeout(std::time::Duration::from_secs(20), endpoint.online()).await;
-        crate::log::line(&format!(
+        auctra_iroh::log::line(&format!(
             "relay authorization: {}",
             if online.is_ok() {
                 "connected"
@@ -186,7 +190,7 @@ pub async fn run_host(args: HostArgs) -> Result<()> {
         .with_context(|| format!("binding control ipc {}", args.control_listen))?;
     let control_task = tokio::spawn(control::serve(state.clone(), listener));
 
-    crate::log::line(&format!(
+    auctra_iroh::log::line(&format!(
         "listening node={} target={} relays={}",
         state.master_id.to_z32(),
         args.target,
@@ -197,7 +201,7 @@ pub async fn run_host(args: HostArgs) -> Result<()> {
         }
     ));
     let direct: Vec<String> = state.direct.iter().map(ToString::to_string).collect();
-    crate::log::raw(&format!(
+    auctra_iroh::log::raw(&format!(
         "HOST:READY node={}{}",
         state.master_id.to_z32(),
         if direct.is_empty() {
@@ -209,7 +213,7 @@ pub async fn run_host(args: HostArgs) -> Result<()> {
 
     tokio::select! {
         _ = run_accept_loop(endpoint.clone(), state) => {}
-        _ = tokio::signal::ctrl_c() => crate::log::line("ctrl-c received, shutting down"),
+        _ = tokio::signal::ctrl_c() => auctra_iroh::log::line("ctrl-c received, shutting down"),
     }
 
     control_task.abort();
@@ -221,26 +225,26 @@ async fn handle_incoming(incoming: Incoming, state: Arc<HostState>) -> Result<()
     let mut accepting = match incoming.accept() {
         Ok(accepting) => accepting,
         Err(err) => {
-            crate::log::line(&format!("handshake refused: {err}"));
+            auctra_iroh::log::line(&format!("handshake refused: {err}"));
             return Ok(());
         }
     };
     let alpn = match accepting.alpn().await {
         Ok(alpn) => alpn,
         Err(err) => {
-            crate::log::line(&format!("alpn negotiation failed: {err}"));
+            auctra_iroh::log::line(&format!("alpn negotiation failed: {err}"));
             return Ok(());
         }
     };
     let conn = match accepting.await {
         Ok(conn) => conn,
         Err(err) => {
-            crate::log::line(&format!("handshake failed: {err}"));
+            auctra_iroh::log::line(&format!("handshake failed: {err}"));
             return Ok(());
         }
     };
     let peer = conn.remote_id();
-    crate::log::line(&format!(
+    auctra_iroh::log::line(&format!(
         "peer {} alpn={} paths: {}",
         peer.to_z32(),
         String::from_utf8_lossy(&alpn),
@@ -250,7 +254,7 @@ async fn handle_incoming(incoming: Incoming, state: Arc<HostState>) -> Result<()
 
     if alpn == ALPN_PAIR {
         if let Err(err) = handle_pair(conn.clone(), state.clone()).await {
-            crate::log::line(&format!("pairing failed for {}: {err:#}", peer.to_z32()));
+            auctra_iroh::log::line(&format!("pairing failed for {}: {err:#}", peer.to_z32()));
         }
         return Ok(());
     }
@@ -302,7 +306,7 @@ async fn redeem(state: &HostState, code: &str) -> Redeem {
 
 async fn handle_pair(conn: Connection, state: Arc<HostState>) -> Result<()> {
     if state.offer.lock().await.is_none() {
-        crate::log::line(&format!(
+        auctra_iroh::log::line(&format!(
             "refused pairing from {}: window closed",
             conn.remote_id().to_z32()
         ));
@@ -346,7 +350,7 @@ async fn handle_pair(conn: Connection, state: Arc<HostState>) -> Result<()> {
     let reply = match redeem(&state, code).await {
         Redeem::Granted(count) => {
             state.allowlist.insert(peer)?;
-            crate::log::line(&format!(
+            auctra_iroh::log::line(&format!(
                 "paired device {} (window still open, {count} enrolled)",
                 peer.to_z32()
             ));
@@ -357,15 +361,15 @@ async fn handle_pair(conn: Connection, state: Arc<HostState>) -> Result<()> {
             return Ok(());
         }
         Redeem::Expired => {
-            crate::log::line(&format!("refused pairing from {}: expired", peer.to_z32()));
+            auctra_iroh::log::line(&format!("refused pairing from {}: expired", peer.to_z32()));
             "ERR expired\n".to_string()
         }
         Redeem::Locked => {
-            crate::log::line(&format!("refused pairing from {}: locked", peer.to_z32()));
+            auctra_iroh::log::line(&format!("refused pairing from {}: locked", peer.to_z32()));
             "ERR locked\n".to_string()
         }
         Redeem::Wrong(left) => {
-            crate::log::line(&format!(
+            auctra_iroh::log::line(&format!(
                 "refused pairing from {}: wrong code ({left} attempts left)",
                 peer.to_z32()
             ));
@@ -384,7 +388,7 @@ async fn handle_rpc(conn: Connection, state: Arc<HostState>) -> Result<()> {
     let peer = conn.remote_id();
     // Invariant: no byte is relayed, and no TCP socket is opened, before this check passes.
     if !state.allowlist.contains(&peer) {
-        crate::log::line(&format!("refused rpc from {}: unauthorized", peer.to_z32()));
+        auctra_iroh::log::line(&format!("refused rpc from {}: unauthorized", peer.to_z32()));
         relay::close(&conn, CLOSE_UNAUTHORIZED, "unauthorized");
         return Ok(());
     }
@@ -414,7 +418,7 @@ async fn handle_rpc(conn: Connection, state: Arc<HostState>) -> Result<()> {
             Err(_) => break,
         };
         streams += 1;
-        crate::log::line(&format!(
+        auctra_iroh::log::line(&format!(
             "relaying stream #{streams} from {}",
             peer.to_z32()
         ));
@@ -423,7 +427,7 @@ async fn handle_rpc(conn: Connection, state: Arc<HostState>) -> Result<()> {
         tokio::spawn(async move {
             if let Err(err) = relay::relay_stream(send, recv, target, Some(&preamble), &token).await
             {
-                crate::log::line(&format!("stream ended: {err:#}"));
+                auctra_iroh::log::line(&format!("stream ended: {err:#}"));
             }
         });
     }
@@ -437,7 +441,7 @@ async fn handle_rpc(conn: Connection, state: Arc<HostState>) -> Result<()> {
             }
         }
     }
-    crate::log::line(&format!("connection closed for {}", peer.to_z32()));
+    auctra_iroh::log::line(&format!("connection closed for {}", peer.to_z32()));
     Ok(())
 }
 
@@ -453,7 +457,7 @@ pub async fn revoke(state: &HostState, peer: EndpointId) -> Result<bool> {
         relay::close(&entry.conn, CLOSE_REVOKED, "revoked");
     }
     if removed {
-        crate::log::line(&format!("revoked device {}", peer.to_z32()));
+        auctra_iroh::log::line(&format!("revoked device {}", peer.to_z32()));
     }
     Ok(removed)
 }

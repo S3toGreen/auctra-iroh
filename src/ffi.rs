@@ -31,6 +31,9 @@ pub const EVENT_CONNECTED: u32 = 1;
 pub const EVENT_DISCONNECTED: u32 = 2;
 pub const EVENT_REVOKED: u32 = 3;
 
+/// C ABI version. Bump only for incompatible struct or function-signature changes.
+pub const ABI_VERSION: &str = "1";
+
 /// Client settings. Optional pointers accept null.
 #[repr(C)]
 pub struct AuctraIrohClientConfig {
@@ -353,11 +356,18 @@ pub unsafe extern "C" fn auctra_iroh_free_string(value: *mut c_char) {
 }
 
 static VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
+static ABI_VERSION_C: &str = "1\0";
 
 /// Library version, NUL-terminated and static.
 #[unsafe(no_mangle)]
 pub extern "C" fn auctra_iroh_version() -> *const c_char {
     VERSION.as_ptr() as *const c_char
+}
+
+/// C ABI version, NUL-terminated and static.
+#[unsafe(no_mangle)]
+pub extern "C" fn auctra_iroh_abi_version() -> *const c_char {
+    ABI_VERSION_C.as_ptr() as *const c_char
 }
 
 unsafe fn required_string(value: *const c_char, name: &str) -> Result<String, String> {
@@ -406,6 +416,11 @@ mod tests {
         assert!(!version.is_null());
         let text = unsafe { CStr::from_ptr(version) }.to_str().unwrap();
         assert!(!text.is_empty());
+
+        let abi = auctra_iroh_abi_version();
+        assert!(!abi.is_null());
+        let abi_text = unsafe { CStr::from_ptr(abi) }.to_str().unwrap();
+        assert_eq!(abi_text, ABI_VERSION);
     }
 
     #[test]

@@ -9,15 +9,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use auctra_iroh::allowlist::Allowlist;
 use auctra_iroh::ffi::{
     AuctraIrohClientConfig, EVENT_CONNECTED, EVENT_REVOKED, auctra_iroh_free_string,
     auctra_iroh_pair, auctra_iroh_start_client, auctra_iroh_stop_client,
 };
-use auctra_iroh::host::{HostConfig, HostState, prepare_host, run_accept_loop};
 use auctra_iroh::keys::{load_or_generate_key, write_atomic_0600};
 use auctra_iroh::net::build_endpoint_with;
 use auctra_iroh::proto::{ALPN_PAIR, ALPN_RPC};
+use auctra_iroh_host::allowlist::Allowlist;
+use auctra_iroh_host::host::{HostConfig, HostState, prepare_host, run_accept_loop};
 use iroh::{Endpoint, RelayMode, SecretKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -194,7 +194,7 @@ async fn client_abi_relays_bytes_and_reports_revocation() {
     let control = control_listener.local_addr().unwrap();
     let control_state = state.clone();
     tokio::spawn(async move {
-        let _ = auctra_iroh::control::serve(control_state, control_listener).await;
+        let _ = auctra_iroh_host::control::serve(control_state, control_listener).await;
     });
 
     // Start the in-process client through the C ABI (blocking call, so off the runtime threads).

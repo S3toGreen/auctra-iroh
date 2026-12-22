@@ -242,41 +242,6 @@ impl Drop for ClientSession {
     }
 }
 
-#[cfg(feature = "host")]
-pub async fn run_client(config: ClientConfig) -> Result<()> {
-    let mut session = ClientSession::start(config).await?;
-
-    crate::log::raw(&format!(
-        "CLIENT:READY port={} node={}",
-        session.port, session.node_id
-    ));
-
-    loop {
-        tokio::select! {
-            event = session.next_event() => match event {
-                Some(ClientEvent::Connected(id)) => crate::log::line(&format!("client connected to {id}")),
-                Some(ClientEvent::Disconnected(reason)) => {
-                    crate::log::line(&format!("client disconnected: {reason}"));
-                }
-                Some(ClientEvent::Revoked) => {
-                    // Terminal state: the ControlApp must stop reconnecting and tell the operator to re-pair.
-                    crate::log::raw("CLIENT:REVOKED");
-                    break;
-                }
-                Some(ClientEvent::Log(line)) => crate::log::line(&line),
-                None => break,
-            },
-            _ = tokio::signal::ctrl_c() => {
-                crate::log::line("ctrl-c received, shutting down");
-                break;
-            }
-        }
-    }
-
-    session.shutdown().await;
-    Ok(())
-}
-
 /// Accepts only a 64-hex AUCTRA2 secret; anything else fails startup instead of silently weakening
 /// the local gate to a short guessable string.
 fn normalize_local_secret(value: Option<&str>) -> Result<Option<String>> {

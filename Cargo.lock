@@ -208,12 +208,25 @@ name = "auctra-iroh"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "iroh",
+ "iroh-services",
+ "rand 0.9.5",
+ "subtle",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "auctra-iroh-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "auctra-iroh",
  "axum",
  "clap",
  "hex",
  "if-addrs",
  "iroh",
- "iroh-services",
  "rand 0.9.5",
  "serde",
  "serde_json",

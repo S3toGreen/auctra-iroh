@@ -1,37 +1,41 @@
+[workspace]
+members = ["host"]
+default-members = [".", "host"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Proprietary"
+publish = false
+
 [package]
 name = "auctra-iroh"
-version = "0.1.0"
-edition = "2024"
+description = "AuctraFlow client SDK for authenticated remote QUIC sessions over iroh"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
 
 [lib]
 name = "auctra_iroh"
 crate-type = ["lib", "cdylib", "staticlib"]
 
-[[bin]]
-name = "auctra-iroh"
-path = "src/main.rs"
-required-features = ["cli"]
-
 [features]
-default = ["host", "cli"]
-host = ["dep:axum", "dep:if-addrs", "tokio/signal"]
-cli = ["dep:clap", "host"]
+default = []
+# Optional n0 iroh-services project integration. Keep this disabled for public client
+# builds unless you explicitly want project API-secret support; never embed a project
+# secret in a shipped client.
+iroh-services = ["dep:iroh-services"]
 
 [dependencies]
+anyhow = "1"
 iroh = "1.5.0"
+iroh-services = { version = "2.0.0", optional = true }
+rand = "0.9"
+subtle = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 tokio-util = "0.7"
-clap = { version = "4", features = ["derive"], optional = true }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-axum = { version = "0.8", optional = true }
-sha2 = "0.10"
-subtle = "2"
-hex = "0.4"
-if-addrs = { version = "0.13", optional = true }
-rand = "0.9"
-anyhow = "1"
-iroh-services = "2.0.0"
 
 [profile.release]
 opt-level = 3

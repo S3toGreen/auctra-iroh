@@ -1,0 +1,184 @@
+name: Release client SDK
+
+on:
+  push:
+    tags:
+      - "iroh-sdk-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  check:
+    name: Verify workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (workspace, deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Check client feature matrix
+        run: |
+          cargo check -p auctra-iroh --no-default-features
+          cargo check -p auctra-iroh --features iroh-services
+
+      - name: Verify both release artifacts build
+        run: |
+          cargo build --release --workspace
+          test -f target/release/libauctra_iroh.so
+          test -x target/release/auctra-iroh
+
+  package:
+    name: Package client SDK (${{ matrix.name }})
+    needs: check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            shell: bash
+            archive_glob: dist/auctra-iroh-sdk-*.tar.gz
+          - name: macos
+            os: macos-14
+            shell: bash
+            archive_glob: dist/auctra-iroh-sdk-*.tar.gz
+          - name: windows-x86_64
+            os: windows-latest
+            shell: pwsh
+            archive_glob: dist/auctra-iroh-sdk-*.zip
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build client SDK library
+        run: cargo build --release -p auctra-iroh --lib
+
+      - name: Package SDK (Unix)
+        if: matrix.shell == 'bash'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#iroh-sdk-v}"
+          else
+            version="dev-${GITHUB_RUN_NUMBER}"
+          fi
+          name="auctra-iroh-sdk-${version}-${{ matrix.name }}"
+          stage="dist/${name}"
+          mkdir -p "${stage}/include" "${stage}/docs" "${stage}/examples"
+          cp include/auctra_iroh.h "${stage}/include/"
+          cp README.md llms.txt "${stage}/"
+          cp -R docs/. "${stage}/docs/"
+          cp -R examples/. "${stage}/examples/"
+          for lib in target/release/libauctra_iroh.so target/release/libauctra_iroh.dylib target/release/libauctra_iroh.a; do
+            if [ -f "${lib}" ]; then cp "${lib}" "${stage}/"; fi
+          done
+          test -n "$(find "${stage}" -maxdepth 1 \( -name '*.so' -o -name '*.dylib' -o -name '*.a' \) -print -quit)"
+          (cd dist && tar -czf "${name}.tar.gz" "${name}")
+
+      - name: Package SDK (Windows)
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME -replace '^iroh-sdk-v', ''
+          } else {
+            $version = "dev-$env:GITHUB_RUN_NUMBER"
+          }
+          $name = "auctra-iroh-sdk-$version-${{ matrix.name }}"
+          $stage = "dist/$name"
+          New-Item -ItemType Directory -Force -Path "$stage/include", "$stage/docs", "$stage/examples" | Out-Null
+          Copy-Item include/auctra_iroh.h "$stage/include/"
+          Copy-Item README.md, llms.txt "$stage/"
+          Copy-Item docs/* "$stage/docs/" -Recurse
+          Copy-Item examples/* "$stage/examples/" -Recurse
+          $libs = Get-ChildItem target/release -File | Where-Object { $_.Name -match 'auctra_iroh.*\.(dll|lib|a)$' }
+          if (-not $libs) { throw 'no client library artifacts found in target/release' }
+          $libs | Copy-Item -Destination $stage
+          Compress-Archive -Path $stage -DestinationPath "dist/$name.zip" -Force
+
+      - name: Upload SDK archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: auctra-iroh-sdk-${{ matrix.name }}
+          path: ${{ matrix.archive_glob }}
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/iroh-sdk-v')
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download SDK archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums and collect files
+        id: release_files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          find . -type f -not -name 'SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          cat SHA256SUMS
+          files=$(find . -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name 'SHA256SUMS' \) | sort)
+          test -n "$files"
+          {
+            echo "files<<EOF"
+            echo "$files"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: ${{ steps.release_files.outputs.files }}

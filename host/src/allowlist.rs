@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use iroh::EndpointId;
 
-use crate::keys::write_atomic_0600;
+use auctra_iroh::keys::write_atomic_0600;
 
 #[derive(Clone)]
 pub struct Allowlist {

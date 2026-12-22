@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use auctra_iroh::{ClientConfig, HostArgs, PairArgs, run_client, run_host, run_pair};
+use auctra_iroh::{ClientConfig, PairArgs, run_pair};
+use auctra_iroh_host::{HostArgs, run_client, run_host};
 
 /// Reads a secret from the environment first: unlike argv, `/proc/<pid>/environ` is not readable by
 /// other users.

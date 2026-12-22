@@ -1,13 +1,11 @@
-//! Client-side and host-side primitives of the `auctra-iroh` sidecar.
+//! AuctraFlow client SDK for authenticated remote QUIC sessions over iroh.
+//!
+//! This crate is the **client-side** transport SDK. The Master-side host sidecar is
+//! intentionally a separate, internal package (`auctra-iroh-host`); clients never need
+//! host, allowlist, or control IPC code.
 
-#[cfg(feature = "host")]
-pub mod allowlist;
 pub mod client;
-#[cfg(feature = "host")]
-pub mod control;
 pub mod ffi;
-#[cfg(feature = "host")]
-pub mod host;
 pub mod keys;
 pub mod log;
 pub mod net;
@@ -15,9 +13,8 @@ pub mod pair;
 pub mod proto;
 pub mod relay;
 
-#[cfg(feature = "host")]
-pub use client::run_client;
 pub use client::{ClientConfig, ClientEvent, ClientSession};
-#[cfg(feature = "host")]
-pub use host::{HostArgs, run_host};
-pub use pair::{PairArgs, run_pair};
+pub use pair::{
+    Invitation, PairArgs, PairFailure, PairOutcome, parse_invitation, redeem, run_pair,
+};
+pub use proto::PROTOCOL_VERSION;

@@ -10,12 +10,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use auctra_iroh::allowlist::Allowlist;
-use auctra_iroh::host::{HostConfig, HostState, prepare_host, run_accept_loop};
 use auctra_iroh::keys::load_or_generate_key;
 use auctra_iroh::net::build_endpoint_with;
 use auctra_iroh::proto::{ALPN_PAIR, ALPN_RPC};
 use auctra_iroh::relay::read_line;
+use auctra_iroh_host::allowlist::Allowlist;
+use auctra_iroh_host::host::{HostConfig, HostState, prepare_host, run_accept_loop};
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, RelayMode, TransportAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -169,7 +169,7 @@ async fn start_harness(target: SocketAddr) -> Harness {
     tokio::spawn(async move { run_accept_loop(loop_endpoint, loop_state).await });
     let control_state = state.clone();
     tokio::spawn(async move {
-        let _ = auctra_iroh::control::serve(control_state, control_listener).await;
+        let _ = auctra_iroh_host::control::serve(control_state, control_listener).await;
     });
 
     let host_addr = dial_addr(&endpoint);

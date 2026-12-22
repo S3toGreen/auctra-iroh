@@ -5,7 +5,7 @@ use iroh::{Endpoint, RelayMode, RelayUrl, SecretKey, endpoint::presets};
 
 /// Environment variable the iroh-services preset reads, so the same secret works for every sidecar
 /// process without threading it through a command line.
-pub const SERVICES_SECRET_ENV: &str = iroh_services::api_secret::API_SECRET_ENV_VAR_NAME;
+pub const SERVICES_SECRET_ENV: &str = "IROH_SERVICES_API_SECRET";
 
 /// Resolves the project API secret: an explicit `--iroh-services-secret` wins over the environment.
 pub fn services_secret(explicit: Option<&str>) -> Option<String> {
@@ -70,21 +70,32 @@ pub async fn build_endpoint_with_policy(
     relay_only: bool,
 ) -> Result<Endpoint> {
     let builder = if let Some(api_secret) = services_secret {
-        let mut preset = iroh_services::preset()
-            .secret_key(secret)
-            .api_secret_from_str(api_secret)
-            .map_err(|err| anyhow::anyhow!("invalid iroh-services API secret: {err}"))?;
-
-        if !relays.is_empty() {
-            preset = preset
-                .relays(relays.iter().map(|url| url.to_string()))
-                .map_err(|err| anyhow::anyhow!("invalid relay url for iroh-services: {err}"))?;
+        #[cfg(not(feature = "iroh-services"))]
+        {
+            let _ = api_secret;
+            anyhow::bail!(
+                "iroh-services support is not enabled in this client SDK build; pass explicit relay URLs or enable the iroh-services feature"
+            );
         }
 
-        let preset = preset
-            .build()
-            .map_err(|err| anyhow::anyhow!("building the iroh-services preset: {err}"))?;
-        Endpoint::builder(preset)
+        #[cfg(feature = "iroh-services")]
+        {
+            let mut preset = iroh_services::preset()
+                .secret_key(secret)
+                .api_secret_from_str(api_secret)
+                .map_err(|err| anyhow::anyhow!("invalid iroh-services API secret: {err}"))?;
+
+            if !relays.is_empty() {
+                preset = preset
+                    .relays(relays.iter().map(|url| url.to_string()))
+                    .map_err(|err| anyhow::anyhow!("invalid relay url for iroh-services: {err}"))?;
+            }
+
+            let preset = preset
+                .build()
+                .map_err(|err| anyhow::anyhow!("building the iroh-services preset: {err}"))?;
+            Endpoint::builder(preset)
+        }
     } else if relays.is_empty() {
         Endpoint::builder(presets::N0).secret_key(secret)
     } else {
@@ -227,53 +238,6 @@ pub fn parse_direct(values: &[String]) -> Result<Vec<std::net::SocketAddr>> {
         }
     }
     Ok(addrs)
-}
-
-/// Addresses a peer can dial directly, without a relay: loopback first, then each non-loopback IPv4
-/// interface carrying the endpoint's bound UDP port. Only unicast, routable addresses are listed.
-#[cfg(feature = "host")]
-pub fn direct_addresses(endpoint: &Endpoint) -> Vec<std::net::SocketAddr> {
-    use std::collections::HashSet;
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-    // Prefer IPv4 sockets: a peer that only knows an IPv4 address can reach them, and they carry the
-    // same port for loopback and LAN dialing. IPv6-only hosts fall back to every bound socket.
-    let bound = endpoint.bound_sockets();
-    let mut ports: Vec<u16> = bound
-        .iter()
-        .filter(|addr| addr.is_ipv4())
-        .map(|addr| addr.port())
-        .collect();
-    if ports.is_empty() {
-        ports = bound.iter().map(|addr| addr.port()).collect();
-    }
-    ports.sort_unstable();
-    ports.dedup();
-
-    let mut out: Vec<SocketAddr> = ports
-        .iter()
-        .map(|port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port))
-        .collect();
-
-    let Ok(interfaces) = if_addrs::get_if_addrs() else {
-        return out;
-    };
-    let mut seen: HashSet<Ipv4Addr> = HashSet::new();
-    for interface in interfaces {
-        if interface.is_loopback() {
-            continue;
-        }
-        let IpAddr::V4(address) = interface.ip() else {
-            continue;
-        };
-        if address.is_link_local() || address.is_unspecified() || !seen.insert(address) {
-            continue;
-        }
-        for port in &ports {
-            out.push(SocketAddr::new(IpAddr::V4(address), *port));
-        }
-    }
-    out
 }
 
 /// Dials `target` with explicit addresses when available, otherwise lets the address lookup

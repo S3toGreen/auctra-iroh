@@ -1,0 +1,47 @@
+auctra-iroh — AuctraFlow client SDK + internal Master-side iroh host
+
+Purpose
+- Client SDK for remote desktop/mobile/third-party clients connecting to one AuctraFlow Master over authenticated iroh QUIC.
+- Host sidecar (`host/`, package `auctra-iroh-host`, binary `auctra-iroh`) is internal server runtime shipped with Master. Do not publish or link it into clients.
+- Relay (`iroh-relay`) is infrastructure only (e.g. GCP e2-micro), not part of the SDK.
+
+Repository layout
+- Root package `auctra-iroh`: public client SDK + C ABI (`libauctra_iroh`).
+  - src/client.rs: ClientConfig, ClientEvent, ClientSession (`start`, `start_direct`, `open_bi`, `next_event`, `shutdown`).
+  - src/pair.rs: parse_invitation, redeem, redeem_with_policy, PairOutcome, PairFailure, PairArgs, run_pair.
+  - src/ffi.rs: C ABI (`auctra_iroh_version`, `auctra_iroh_abi_version`, `auctra_iroh_pair`, `auctra_iroh_start_client`, `auctra_iroh_client_port`, `auctra_iroh_client_node_id`, `auctra_iroh_stop_client`, `auctra_iroh_free_string`).
+  - src/net.rs: relay/direct endpoint construction; src/proto.rs: ALPNs, AUCTRA1/AUCTRA2, close codes, PROTOCOL_VERSION = "auctra/1"; src/keys.rs: 0600 key persistence; src/relay.rs: relay streams.
+- `host/`: internal `auctra-iroh-host` package, binary `auctra-iroh` (subcommands host/client/pair). Host owns allowlist/pairing/control/revocation and relays to Master Port A.
+- `include/auctra_iroh.h`: C header.
+- `docs/SDK_GUIDE.md`, `docs/PROTOCOL.md`, `docs/RELAY_DEPLOYMENT.md`, `docs/RELEASE.md`.
+- `examples/`: Rust and C usage.
+
+Build and verify
+- Default (client lib + host binary): `cargo build --release` -> `target/release/libauctra_iroh.so|.dylib|auctra_iroh.dll` and `target/release/auctra-iroh`.
+- Client only: `cargo build --release -p auctra-iroh --lib`.
+- Host only: `cargo build --release -p auctra-iroh-host`.
+- Checks: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
+- Optional feature `iroh-services` is off by default in the client SDK; host enables it. Never embed `IROH_SERVICES_API_SECRET` in shipped clients.
+
+Pairing and protocol
+- Invitation: `pair://<master-node-id>/?code=<code>&relays=<urlencoded comma list>&direct=<ip:port list>`; optional `PAIRING:` prefix.
+- ALPNs: `/auctra/pair/1`, `/auctra/rpc/1`.
+- Pairing stream: client writes `PAIR1 <code>\n`; host replies `OK <master-node-id>\n` or `ERR invalid|expired|locked|malformed\n`.
+- RPC: host checks allowlist before opening TCP to Master Port A; writes `AUCTRA1 <64-hex-sidecar-secret> <peer-node-id>\n`.
+- Close codes: 0x50 pairing closed, 0x51 unauthorized, 0x52 revoked.
+- Loopback bridge (`ClientSession::start`/C ABI): local TCP client must send `AUCTRA2 <64-hex-local-secret>\n`. Prefer `start_direct` + `open_bi` in Rust clients.
+- PairOutcome returns master_id, relays, direct; persist these yourself (e.g. `0600` peer.json) for `iroh://<node>` reconnect. SDK does not auto-write peer.json.
+
+Security invariants
+- One host per Master; all services are routed through Master, never direct to service ports.
+- Never put broker credentials, daemon secrets, extension tokens, or project API secret in client SDK/binary.
+- Pairing codes/URIs are secrets; keys and persisted peer metadata are 0600.
+- Revoked clients receive CLOSE_REVOKED and must stop reconnecting until re-paired.
+- Do not log tokens or pairing codes.
+
+Release
+- Current metadata: license = Proprietary, publish = false.
+- Release workflow: `.github/workflows/sdk-release.yml`, tag `iroh-sdk-v*`; packages client lib + header + docs only. Host binary ships with Master.
+- Host relay deployment: GCP e2-micro guide in docs/RELAY_DEPLOYMENT.md (TCP 80/443, UDP 7842; egress/latency limits; no Cloudflare proxy).
+
+Start here for tasks: docs/SDK_GUIDE.md for integration, docs/PROTOCOL.md for wire details, docs/RELAY_DEPLOYMENT.md for relay ops, docs/RELEASE.md for release.
