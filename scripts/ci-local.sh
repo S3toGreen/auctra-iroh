@@ -13,6 +13,13 @@ cd "$(dirname "$0")/.."
 
 step() { printf '\n==> %s\n' "$1"; }
 
+step 'workflow action runtimes (no Node-20 actions)'
+# Node-24 majors: upload-artifact >=v6, download-artifact >=v7, action-gh-release >=v3.
+if grep -rnE 'upload-artifact@v[0-5]([^0-9]|$)|download-artifact@v[0-6]([^0-9]|$)|action-gh-release@v2([^0-9]|$)' .github/workflows/; then
+    echo 'ci-local: Node-20 action reference found above — bump to the Node-24 major' >&2
+    exit 1
+fi
+
 step 'format check'
 cargo fmt --all -- --check
 
