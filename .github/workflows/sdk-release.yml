@@ -69,12 +69,10 @@ jobs:
             os: ubuntu-24.04
             shell: bash
             archive_glob: dist/auctra-iroh-sdk-*.tar.gz
-          # COMMENTED OUT: hosted macOS runners are not being acquired
-          # (capacity shortage). Re-enable when macOS jobs run reliably.
-          # - name: macos
-          #   os: macos-15
-          #   shell: bash
-          #   archive_glob: dist/auctra-iroh-sdk-*.tar.gz
+          - name: macos
+            os: macos-15
+            shell: bash
+            archive_glob: dist/auctra-iroh-sdk-*.tar.gz
           - name: windows-x86_64
             os: windows-latest
             shell: pwsh
