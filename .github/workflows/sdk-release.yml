@@ -145,10 +145,135 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  package-android:
+    name: Package client SDK (android-arm64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android NDK
+        shell: bash
+        run: |
+          # sdkmanager directly (setup-android actions break on newer
+          # cmdline-tools). Licenses first; install without a `yes` pipe
+          # (bash -eo pipefail turns SIGPIPE into a step failure), then
+          # verify the NDK directory landed.
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          sdkmanager_bin="$(command -v sdkmanager || echo "$sdk/cmdline-tools/latest/bin/sdkmanager")"
+          yes | "$sdkmanager_bin" --licenses >/dev/null || true
+          "$sdkmanager_bin" "ndk;27.2.12479018"
+          test -d "$sdk/ndk/27.2.12479018"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Build client SDK library (Android arm64)
+        shell: bash
+        run: |
+          rustup target add aarch64-linux-android
+          toolchain="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          # android24 clang matches the ControlApp minSdk (24.0).
+          export CC_aarch64_linux_android="$toolchain/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$toolchain/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android24-clang"
+          cargo build --release --lib -p auctra-iroh --target aarch64-linux-android
+
+      - name: Package SDK (Android)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#iroh-sdk-v}"
+          else
+            version="dev-${GITHUB_RUN_NUMBER}"
+          fi
+          name="auctra-iroh-sdk-${version}-android-arm64"
+          stage="dist/${name}"
+          mkdir -p "${stage}/include" "${stage}/docs" "${stage}/examples"
+          cp include/auctra_iroh.h "${stage}/include/"
+          cp README.md llms.txt "${stage}/"
+          cp -R docs/. "${stage}/docs/"
+          cp -R examples/. "${stage}/examples/"
+          cp target/aarch64-linux-android/release/libauctra_iroh.so "${stage}/"
+          (cd dist && tar -czf "${name}.tar.gz" "${name}")
+
+      - name: Upload SDK archive
+        uses: actions/upload-artifact@v6
+        with:
+          name: auctra-iroh-sdk-android-arm64
+          path: dist/auctra-iroh-sdk-*-android-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  package-ios:
+    name: Package client SDK (iOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build client SDK libraries (iOS device + simulator)
+        shell: bash
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          cargo build --release --lib -p auctra-iroh --target aarch64-apple-ios
+          cargo build --release --lib -p auctra-iroh --target aarch64-apple-ios-sim
+
+      - name: Package SDK (iOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#iroh-sdk-v}"
+          else
+            version="dev-${GITHUB_RUN_NUMBER}"
+          fi
+          name="auctra-iroh-sdk-${version}-ios"
+          stage="dist/${name}"
+          mkdir -p "${stage}/include" "${stage}/docs" "${stage}/examples"
+          cp include/auctra_iroh.h "${stage}/include/"
+          cp README.md llms.txt "${stage}/"
+          cp -R docs/. "${stage}/docs/"
+          cp -R examples/. "${stage}/examples/"
+          cp target/aarch64-apple-ios/release/libauctra_iroh.a "${stage}/libauctra_iroh_ios.a"
+          cp target/aarch64-apple-ios-sim/release/libauctra_iroh.a "${stage}/libauctra_iroh_ios_sim.a"
+          (cd dist && tar -czf "${name}.tar.gz" "${name}")
+
+      - name: Upload SDK archive
+        uses: actions/upload-artifact@v6
+        with:
+          name: auctra-iroh-sdk-ios
+          path: dist/auctra-iroh-sdk-*-ios.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/iroh-sdk-v')
-    needs: package
+    needs: [package, package-android, package-ios]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
