@@ -261,7 +261,9 @@ pub fn endpoint_addr(
 mod tests {
     use super::*;
 
+    #[cfg(not(feature = "iroh-services"))]
     struct EnvGuard;
+    #[cfg(not(feature = "iroh-services"))]
     impl Drop for EnvGuard {
         fn drop(&mut self) {
             // SAFETY: this unit test is the only reader/writer of this variable in this binary.
@@ -291,7 +293,7 @@ mod tests {
             SecretKey::generate(),
             vec![b"/auctra/rpc/1".to_vec()],
             &[relay],
-            explicit_services_secret(None),
+            explicit_services_secret(None).as_deref(),
             false,
         )
         .await
