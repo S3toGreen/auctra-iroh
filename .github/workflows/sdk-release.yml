@@ -138,7 +138,7 @@ jobs:
           Compress-Archive -Path $stage -DestinationPath "dist/$name.zip" -Force
 
       - name: Upload SDK archive
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: auctra-iroh-sdk-${{ matrix.name }}
           path: ${{ matrix.archive_glob }}
@@ -155,7 +155,7 @@ jobs:
       contents: write
     steps:
       - name: Download SDK archives
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v7
         with:
           path: release-assets
           merge-multiple: true
