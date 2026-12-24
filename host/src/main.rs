@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use auctra_iroh::{ClientConfig, PairArgs, run_pair};
-use auctra_iroh_host::{HostArgs, run_client, run_host};
+use auctra_iroh_host::{HostArgs, resolve_services_secret, run_client, run_host};
 
 /// Reads a secret from the environment first: unlike argv, `/proc/<pid>/environ` is not readable by
 /// other users.
@@ -141,7 +141,7 @@ async fn main() {
             listen,
             relays,
             direct,
-            services_secret: iroh_services_secret,
+            services_secret: resolve_services_secret(iroh_services_secret.as_deref()),
             local_secret: env_or_arg("AUCTRAFLOW_LOCAL_SECRET", local_secret),
             relay_only,
         })
@@ -164,7 +164,7 @@ async fn main() {
                         uri,
                         code,
                         relays,
-                        services_secret: iroh_services_secret,
+                        services_secret: resolve_services_secret(iroh_services_secret.as_deref()),
                         relay_only,
                     })
                     .await

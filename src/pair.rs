@@ -83,8 +83,9 @@ pub async fn run_pair(args: PairArgs) -> Result<i32> {
 
 /// Redeems `uri` (or `node` + `code`) and returns the master's node id.
 ///
-/// `relays` in the URI are used in addition to `IROH_SERVICES_API_SECRET` / the default relays, so
-/// a client paired with a custom relay set keeps using it on every later connect.
+/// `relays` in the URI are used in addition to an explicitly supplied project secret / the
+/// default relays, so a client paired with a custom relay set keeps using it on every later
+/// connect.
 pub async fn redeem(
     uri: &str,
     code: Option<&str>,
@@ -143,7 +144,7 @@ pub async fn redeem_with_policy(
         .map_err(|err| PairFailure::new(format!("creating {}: {err}", data_dir.display())))?;
     let key: SecretKey = load_or_generate_key(data_dir, "client.key")
         .map_err(|err| PairFailure::new(format!("{err:#}")))?;
-    let services = net::services_secret(services_secret);
+    let services = net::explicit_services_secret(services_secret);
     let endpoint = net::build_endpoint_with_policy(
         key,
         vec![ALPN_PAIR.to_vec()],

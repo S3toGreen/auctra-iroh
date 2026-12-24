@@ -3,23 +3,19 @@
 use anyhow::{Context, Result};
 use iroh::{Endpoint, RelayMode, RelayUrl, SecretKey, endpoint::presets};
 
-/// Environment variable the iroh-services preset reads, so the same secret works for every sidecar
-/// process without threading it through a command line.
-pub const SERVICES_SECRET_ENV: &str = "IROH_SERVICES_API_SECRET";
-
-/// Resolves the project API secret: an explicit `--iroh-services-secret` wins over the environment.
-pub fn services_secret(explicit: Option<&str>) -> Option<String> {
+/// Normalizes an explicit iroh-services project API secret.
+///
+/// The client SDK never reads `IROH_SERVICES_API_SECRET` implicitly: a developer or operator
+/// environment must not silently change how a shipped client builds its endpoint. Host/CLI
+/// callers resolve their own environment variable and pass the value explicitly.
+pub fn explicit_services_secret(explicit: Option<&str>) -> Option<String> {
     if let Some(value) = explicit {
         let trimmed = value.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
     }
-
-    std::env::var(SERVICES_SECRET_ENV)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+    None
 }
 
 /// Splits a comma-separated argument value: trims each part and drops empties.
@@ -50,7 +46,8 @@ pub fn parse_relays(values: &[String]) -> Result<Vec<RelayUrl>> {
 ///
 /// Three configurations, in order of precedence:
 ///
-/// 1. **iroh-services project secret** (`--iroh-services-secret` or `IROH_SERVICES_API_SECRET`):
+/// 1. **iroh-services project secret** (explicitly passed by the caller; the client SDK never
+///    reads an environment variable):
 ///    the preset applies `presets::N0`, overlays the relay map (the public n0 relays unless
 ///    `--relays` is given) and attaches a project access token scoped to this endpoint's key, which
 ///    raises the relay bandwidth and attributes the traffic to the project.
@@ -258,4 +255,47 @@ pub fn endpoint_addr(
             .map(iroh::TransportAddr::Relay)
             .chain(direct.iter().copied().map(iroh::TransportAddr::Ip)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct EnvGuard;
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: this unit test is the only reader/writer of this variable in this binary.
+            unsafe { std::env::remove_var("IROH_SERVICES_API_SECRET") };
+        }
+    }
+
+    #[test]
+    fn explicit_services_secret_trims_and_ignores_empty_values() {
+        assert_eq!(
+            explicit_services_secret(Some("  secret  ")),
+            Some("secret".into())
+        );
+        assert_eq!(explicit_services_secret(Some("   ")), None);
+        assert_eq!(explicit_services_secret(None), None);
+    }
+
+    #[cfg(not(feature = "iroh-services"))]
+    #[tokio::test]
+    async fn client_with_explicit_relays_ignores_services_env_without_feature() {
+        // SAFETY: test-only environment mutation; the client SDK no longer reads this variable.
+        unsafe { std::env::set_var("IROH_SERVICES_API_SECRET", "env-secret") };
+        let _guard = EnvGuard;
+
+        let relay: RelayUrl = "https://relay.example.com/".parse().unwrap();
+        let endpoint = build_endpoint_with_policy(
+            SecretKey::generate(),
+            vec![b"/auctra/rpc/1".to_vec()],
+            &[relay],
+            explicit_services_secret(None),
+            false,
+        )
+        .await
+        .expect("explicit relay endpoint must build without iroh-services even when env is set");
+        endpoint.close().await;
+    }
 }

@@ -47,7 +47,8 @@ pub struct AuctraIrohClientConfig {
     pub relays_csv: *const c_char,
     /// Comma-separated `ip:port` addresses to dial directly (LAN or same host), or null.
     pub direct_addrs_csv: *const c_char,
-    /// iroh-services project API secret, or null for the `IROH_SERVICES_API_SECRET` environment.
+    /// Optional iroh-services project API secret, or null for no project preset. Requires the SDK
+    /// crate feature `iroh-services`.
     pub services_secret: *const c_char,
     /// AUCTRA2 secret (64 hex chars) the loopback listener demands before relaying, or null to
     /// leave it open. ControlApp always sets one: without it the listener is an unauthenticated

@@ -83,7 +83,7 @@ impl ClientSession {
         let local_secret = normalize_local_secret(config.local_secret.as_deref())?;
         let relays = net::parse_relays(&config.relays)?;
         let direct = net::parse_direct(&config.direct)?;
-        let services = net::services_secret(config.services_secret.as_deref());
+        let services = net::explicit_services_secret(config.services_secret.as_deref());
         let endpoint = net::build_endpoint_with_policy(
             key,
             vec![ALPN_RPC.to_vec()],
@@ -159,7 +159,7 @@ impl ClientSession {
         let key: SecretKey = load_or_generate_key(&config.data_dir, "client.key")?;
         let relays = net::parse_relays(&config.relays)?;
         let direct = net::parse_direct(&config.direct)?;
-        let services = net::services_secret(config.services_secret.as_deref());
+        let services = net::explicit_services_secret(config.services_secret.as_deref());
         let endpoint = net::build_endpoint_with_policy(
             key,
             vec![ALPN_RPC.to_vec()],

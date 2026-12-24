@@ -25,6 +25,7 @@ use auctra_iroh::relay;
 use crate::allowlist::Allowlist;
 use crate::control;
 use crate::direct::direct_addresses;
+use crate::resolve_services_secret;
 
 /// Maximum accepted length of the pairing request line.
 const PAIR_LINE_MAX: usize = 256;
@@ -143,7 +144,7 @@ pub async fn run_host(args: HostArgs) -> Result<()> {
     let allowlist = Allowlist::load(dir.join("authorized_devices.json"))?;
     let relays = net::parse_relays(&args.relays)?;
 
-    let services = net::services_secret(args.services_secret.as_deref());
+    let services = resolve_services_secret(args.services_secret.as_deref());
     let endpoint = net::build_endpoint_with_policy(
         key,
         vec![ALPN_RPC.to_vec(), ALPN_PAIR.to_vec()],
