@@ -109,10 +109,12 @@ jobs:
           cp README.md llms.txt "${stage}/"
           cp -R docs/. "${stage}/docs/"
           cp -R examples/. "${stage}/examples/"
-          for lib in target/release/libauctra_iroh.so target/release/libauctra_iroh.dylib target/release/libauctra_iroh.a; do
+          # Dynamic libraries only: desktop consumers load .so/.dylib at runtime.
+          # The static archive is ~10x larger and ships only for iOS (static linking).
+          for lib in target/release/libauctra_iroh.so target/release/libauctra_iroh.dylib; do
             if [ -f "${lib}" ]; then cp "${lib}" "${stage}/"; fi
           done
-          test -n "$(find "${stage}" -maxdepth 1 \( -name '*.so' -o -name '*.dylib' -o -name '*.a' \) -print -quit)"
+          test -n "$(find "${stage}" -maxdepth 1 \( -name '*.so' -o -name '*.dylib' \) -print -quit)"
           (cd dist && tar -czf "${name}.tar.gz" "${name}")
 
       - name: Package SDK (Windows)
@@ -132,7 +134,8 @@ jobs:
           Copy-Item README.md, llms.txt "$stage/"
           Copy-Item docs/* "$stage/docs/" -Recurse
           Copy-Item examples/* "$stage/examples/" -Recurse
-          $libs = Get-ChildItem target/release -File | Where-Object { $_.Name -match 'auctra_iroh.*\.(dll|lib|a)$' }
+          # Dynamic library only (see Unix packaging step): no static .lib/.a payloads.
+          $libs = Get-ChildItem target/release -File | Where-Object { $_.Name -match 'auctra_iroh.*\.dll$' }
           if (-not $libs) { throw 'no client library artifacts found in target/release' }
           $libs | Copy-Item -Destination $stage
           Compress-Archive -Path $stage -DestinationPath "dist/$name.zip" -Force
