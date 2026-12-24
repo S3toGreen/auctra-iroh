@@ -20,6 +20,9 @@ if grep -rnE 'upload-artifact@v[0-5]([^0-9]|$)|download-artifact@v[0-6]([^0-9]|$
     exit 1
 fi
 
+step 'release-assets path collection (action-gh-release workspace-relative globs)'
+bash scripts/test-release-assets.sh
+
 step 'format check'
 cargo fmt --all -- --check
 

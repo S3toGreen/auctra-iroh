@@ -16,6 +16,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  ANDROID_NDK_VERSION: "27.2.12479018"
 
 jobs:
   check:
@@ -150,6 +151,7 @@ jobs:
 
   package-android:
     name: Package client SDK (android-arm64)
+    needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -170,9 +172,25 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Install Android NDK
+      - name: Resolve Android NDK path
         shell: bash
         run: |
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_NDK_HOME=${sdk}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Cache Android NDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_NDK_HOME }}
+          key: android-ndk-${{ runner.os }}-${{ env.ANDROID_NDK_VERSION }}
+
+      - name: Install Android NDK (if missing)
+        shell: bash
+        run: |
+          if [ -d "$ANDROID_NDK_HOME" ]; then
+            echo "Android NDK ${ANDROID_NDK_VERSION} already present at ${ANDROID_NDK_HOME}"
+            exit 0
+          fi
           # sdkmanager directly (setup-android actions break on newer
           # cmdline-tools). Licenses first; install without a `yes` pipe
           # (bash -eo pipefail turns SIGPIPE into a step failure), then
@@ -180,9 +198,8 @@ jobs:
           sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           sdkmanager_bin="$(command -v sdkmanager || echo "$sdk/cmdline-tools/latest/bin/sdkmanager")"
           yes | "$sdkmanager_bin" --licenses >/dev/null || true
-          "$sdkmanager_bin" "ndk;27.2.12479018"
-          test -d "$sdk/ndk/27.2.12479018"
-          echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          "$sdkmanager_bin" "ndk;${ANDROID_NDK_VERSION}"
+          test -d "$ANDROID_NDK_HOME"
 
       - name: Build client SDK library (Android arm64)
         shell: bash
@@ -220,13 +237,14 @@ jobs:
           name: auctra-iroh-sdk-android-arm64
           path: dist/auctra-iroh-sdk-*-android-arm64.tar.gz
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 14
 
   # COMMENTED OUT: hosted macOS runners are not being acquired (capacity
-  # shortage). Re-enable this job, the macos matrix entry above, and its
-  # entry in the release job `needs:` when macOS jobs run reliably.
+  # shortage). Re-enable this job and its entry in the release job `needs:`
+  # when macOS jobs run reliably.
   # package-ios:
   #   name: Package client SDK (iOS arm64)
+  #   needs: check
   #   runs-on: macos-15
   #   timeout-minutes: 30
   #   steps:
@@ -274,17 +292,24 @@ jobs:
   #         name: auctra-iroh-sdk-ios
   #         path: dist/auctra-iroh-sdk-*-ios.tar.gz
   #         if-no-files-found: error
-  #         retention-days: 30
+  #         retention-days: 14
 
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/iroh-sdk-v')
-    needs: [package, package-android]  # + package-ios when re-enabled (see below)
+    needs: [package, package-android] # + package-ios when re-enabled
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      - name: Checkout scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+          sparse-checkout-cone-mode: false
+
       - name: Download SDK archives
         uses: actions/download-artifact@v7
         with:
@@ -294,18 +319,7 @@ jobs:
       - name: Generate checksums and collect files
         id: release_files
         shell: bash
-        run: |
-          set -euo pipefail
-          cd release-assets
-          find . -type f -not -name 'SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
-          cat SHA256SUMS
-          files=$(find . -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name 'SHA256SUMS' \) | sort)
-          test -n "$files"
-          {
-            echo "files<<EOF"
-            echo "$files"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+        run: bash scripts/collect-release-assets.sh release-assets
 
       - name: Publish release
         uses: softprops/action-gh-release@v3
