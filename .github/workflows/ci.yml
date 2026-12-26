@@ -45,7 +45,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test workspace
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
+          cargo test -p auctra-iroh --no-default-features
 
       - name: Check client feature matrix
         run: |

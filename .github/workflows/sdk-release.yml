@@ -44,7 +44,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test workspace
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
+          cargo test -p auctra-iroh --no-default-features
 
       - name: Check client feature matrix
         run: |
@@ -61,7 +63,7 @@ jobs:
     name: Package client SDK (${{ matrix.name }})
     needs: check
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -91,7 +93,31 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build client SDK library
+        if: matrix.name != 'macos'
         run: cargo build --release -p auctra-iroh --lib
+
+      - name: Build client SDK library (macOS universal arm64 + x86_64)
+        if: matrix.name == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release -p auctra-iroh --lib --target aarch64-apple-darwin
+          cargo build --release -p auctra-iroh --lib --target x86_64-apple-darwin
+          mkdir -p target/release
+          lipo -create \
+            target/aarch64-apple-darwin/release/libauctra_iroh.dylib \
+            target/x86_64-apple-darwin/release/libauctra_iroh.dylib \
+            -output target/release/libauctra_iroh.dylib
+          info="$(lipo -info target/release/libauctra_iroh.dylib)"
+          echo "$info"
+          case "$info" in
+            *arm64*x86_64*|*x86_64*arm64*) ;;
+            *) echo "Expected universal arm64 + x86_64 dylib, got: $info" >&2; exit 1 ;;
+          esac
+          install_name_tool -id @rpath/libauctra_iroh.dylib target/release/libauctra_iroh.dylib
+          codesign --force --sign - target/release/libauctra_iroh.dylib
+          codesign --verify --verbose target/release/libauctra_iroh.dylib
 
       - name: Package SDK (Unix)
         if: matrix.shell == 'bash'
@@ -179,7 +205,7 @@ jobs:
           echo "ANDROID_NDK_HOME=${sdk}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Cache Android NDK
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ env.ANDROID_NDK_HOME }}
           key: android-ndk-${{ runner.os }}-${{ env.ANDROID_NDK_VERSION }}

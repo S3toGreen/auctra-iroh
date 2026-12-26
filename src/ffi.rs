@@ -128,6 +128,8 @@ pub unsafe extern "C" fn auctra_iroh_start_client(
         .name("auctra-iroh-client".to_string())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("auctra-iroh-w")
                 .enable_all()
                 .build()
             {
@@ -141,7 +143,10 @@ pub unsafe extern "C" fn auctra_iroh_start_client(
             // A panic in the transport must stop this session only, never abort the host app.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 runtime.block_on(async move {
-                    let mut session = match ClientSession::start(config).await {
+                    let mut session = match tokio::select! {
+                        _ = thread_cancel.cancelled() => return,
+                        res = ClientSession::start(config) => res,
+                    } {
                         Ok(session) => session,
                         Err(err) => {
                             let _ = ready_tx.send(Err(format!("{err:#}")));
@@ -183,7 +188,13 @@ pub unsafe extern "C" fn auctra_iroh_start_client(
             unsafe { write_out_string(out_error, message) };
             return std::ptr::null_mut();
         }
-        Err(_) => {
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            cancel.cancel();
+            let _ = thread.join();
+            unsafe { write_out_string(out_error, "the client thread exited before binding") };
+            return std::ptr::null_mut();
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             cancel.cancel();
             let _ = thread.join();
             unsafe { write_out_string(out_error, "the client did not bind within 30 s") };
@@ -313,6 +324,8 @@ pub unsafe extern "C" fn auctra_iroh_pair(
     };
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("auctra-iroh-pair")
         .enable_all()
         .build()
     {
@@ -323,14 +336,22 @@ pub unsafe extern "C" fn auctra_iroh_pair(
         }
     };
 
-    let outcome = runtime.block_on(pair::redeem(
-        &uri,
-        code.as_deref(),
-        &relays,
-        std::path::Path::new(&data_dir),
-        timeout,
-        services_secret.as_deref(),
-    ));
+    let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(pair::redeem(
+            &uri,
+            code.as_deref(),
+            &relays,
+            std::path::Path::new(&data_dir),
+            timeout,
+            services_secret.as_deref(),
+        ))
+    })) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            unsafe { write_out_string(out_reason, "panic during pairing") };
+            return 2;
+        }
+    };
 
     match outcome {
         Ok(outcome) => {

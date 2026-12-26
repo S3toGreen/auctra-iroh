@@ -71,29 +71,37 @@ pub struct ClientSession {
     tasks: Vec<JoinHandle<()>>,
 }
 
+/// Shared endpoint initialization for both loopback-relay and direct-stream sessions.
+async fn init_session_endpoint(
+    config: &ClientConfig,
+) -> Result<(Endpoint, String, iroh::EndpointAddr, Vec<SocketAddr>)> {
+    let target: EndpointId = EndpointId::from_z32(config.target_node.trim())
+        .map_err(|err| anyhow::anyhow!("invalid target node id: {err}"))?;
+    std::fs::create_dir_all(&config.data_dir)
+        .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
+    let key: SecretKey = load_or_generate_key(&config.data_dir, "client.key")?;
+    let relays = net::parse_relays(&config.relays)?;
+    let direct = net::parse_direct(&config.direct)?;
+    let services = net::explicit_services_secret(config.services_secret.as_deref());
+    let endpoint = net::build_endpoint_with_policy(
+        key,
+        vec![ALPN_RPC.to_vec()],
+        &relays,
+        services.as_deref(),
+        config.relay_only,
+    )
+    .await?;
+    let node_id = endpoint.id().to_z32();
+    let remote = net::endpoint_addr(target, &relays, &direct);
+    Ok((endpoint, node_id, remote, direct))
+}
+
 impl ClientSession {
     /// Binds the loopback listener and starts connecting. Returns as soon as the port is known;
     /// whether the master is reachable is reported through [`ClientEvent::Connected`].
     pub async fn start(config: ClientConfig) -> Result<ClientSession> {
-        let target: EndpointId = EndpointId::from_z32(config.target_node.trim())
-            .map_err(|err| anyhow::anyhow!("invalid target node id: {err}"))?;
-        std::fs::create_dir_all(&config.data_dir)
-            .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
-        let key: SecretKey = load_or_generate_key(&config.data_dir, "client.key")?;
         let local_secret = normalize_local_secret(config.local_secret.as_deref())?;
-        let relays = net::parse_relays(&config.relays)?;
-        let direct = net::parse_direct(&config.direct)?;
-        let services = net::explicit_services_secret(config.services_secret.as_deref());
-        let endpoint = net::build_endpoint_with_policy(
-            key,
-            vec![ALPN_RPC.to_vec()],
-            &relays,
-            services.as_deref(),
-            config.relay_only,
-        )
-        .await?;
-        let node_id = endpoint.id().to_z32();
-        let remote = net::endpoint_addr(target, &relays, &direct);
+        let (endpoint, node_id, remote, direct) = init_session_endpoint(&config).await?;
 
         let listener = TcpListener::bind(config.listen)
             .await
@@ -152,24 +160,7 @@ impl ClientSession {
     /// Intended for embedded Rust and mobile clients that open bidirectional QUIC streams directly
     /// via [`ClientSession::open_bi`]. `port` is always `0`.
     pub async fn start_direct(config: ClientConfig) -> Result<ClientSession> {
-        let target: EndpointId = EndpointId::from_z32(config.target_node.trim())
-            .map_err(|err| anyhow::anyhow!("invalid target node id: {err}"))?;
-        std::fs::create_dir_all(&config.data_dir)
-            .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
-        let key: SecretKey = load_or_generate_key(&config.data_dir, "client.key")?;
-        let relays = net::parse_relays(&config.relays)?;
-        let direct = net::parse_direct(&config.direct)?;
-        let services = net::explicit_services_secret(config.services_secret.as_deref());
-        let endpoint = net::build_endpoint_with_policy(
-            key,
-            vec![ALPN_RPC.to_vec()],
-            &relays,
-            services.as_deref(),
-            config.relay_only,
-        )
-        .await?;
-        let node_id = endpoint.id().to_z32();
-        let remote = net::endpoint_addr(target, &relays, &direct);
+        let (endpoint, node_id, remote, direct) = init_session_endpoint(&config).await?;
 
         let (events, receiver) = mpsc::unbounded_channel();
         if !direct.is_empty() {
@@ -307,8 +298,11 @@ async fn accept_loop(
     cancel: CancellationToken,
     local_secret: Option<String>,
 ) {
-    let mut rejected_peers: std::collections::HashSet<SocketAddr> =
-        std::collections::HashSet::new();
+    let rejected_peers = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::<
+        std::net::IpAddr,
+    >::new()));
+    let handshake_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
+    let local_secret = local_secret.map(std::sync::Arc::<str>::from);
     loop {
         let accepted = tokio::select! {
             _ = cancel.cancelled() => return,
@@ -318,28 +312,56 @@ async fn accept_loop(
             Ok(pair) => pair,
             Err(err) => {
                 let _ = events.send(ClientEvent::Log(format!("local accept failed: {err}")));
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
                 continue;
             }
         };
-        if let Some(secret) = local_secret.as_deref() {
-            let line = read_handshake_line(&mut socket).await;
-            if !line.is_some_and(|line| local_secret_matches(secret, &line)) {
-                // One line per peer, not per attempt: a local scanner must not be able to flood the log.
-                if rejected_peers.insert(peer) {
-                    let _ = events.send(ClientEvent::Log(
-                        "[iroh-client] local peer rejected (missing or bad AUCTRA2)".to_string(),
-                    ));
-                    if rejected_peers.len() > 1024 {
-                        rejected_peers.clear();
-                    }
-                }
-                drop(socket);
-                continue;
-            }
-        }
+        let permit = tokio::select! {
+            _ = cancel.cancelled() => return,
+            res = handshake_slots.clone().acquire_owned() => match res {
+                Ok(permit) => permit,
+                Err(_) => return,
+            },
+        };
         let rx = rx.clone();
         let events = events.clone();
+        let cancel = cancel.clone();
+        let local_secret = local_secret.clone();
+        let rejected_peers = rejected_peers.clone();
         tokio::spawn(async move {
+            // Perform the AUCTRA2 handshake off the accept loop so a stalled local peer
+            // never blocks other clients for HANDSHAKE_TIMEOUT.
+            if let Some(secret) = local_secret.as_deref() {
+                let line = tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    line = read_handshake_line(&mut socket) => line,
+                };
+                if !line.is_some_and(|line| local_secret_matches(secret, &line)) {
+                    // One line per IP, not per ephemeral port: a local scanner must not flood the log.
+                    let first = {
+                        let mut peers = rejected_peers
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let inserted = peers.insert(peer.ip());
+                        if peers.len() > 1024 {
+                            peers.clear();
+                        }
+                        inserted
+                    };
+                    if first {
+                        let _ = events.send(ClientEvent::Log(
+                            "[iroh-client] local peer rejected (missing or bad AUCTRA2)"
+                                .to_string(),
+                        ));
+                    }
+                    drop(socket);
+                    return;
+                }
+            }
+            drop(permit);
             let connection = match wait_for_connection(rx).await {
                 Some(connection) => connection,
                 None => {
@@ -351,8 +373,9 @@ async fn accept_loop(
             };
             match connection.open_bi().await {
                 Ok((send, recv)) => {
-                    let token = CancellationToken::new();
-                    if let Err(err) = relay::relay_tcp(send, recv, socket, None, &token).await {
+                    if let Err(err) = relay::relay_tcp(send, recv, socket, None, &cancel).await
+                        && !cancel.is_cancelled()
+                    {
                         let _ = events.send(ClientEvent::Log(format!(
                             "local {peer} stream ended: {err:#}"
                         )));
@@ -400,7 +423,11 @@ async fn supervise(
             return;
         }
         let started = Instant::now();
-        match endpoint.connect(remote.clone(), ALPN_RPC).await {
+        let connect_result = tokio::select! {
+            _ = cancel.cancelled() => return,
+            res = endpoint.connect(remote.clone(), ALPN_RPC) => res,
+        };
+        match connect_result {
             Ok(conn) => {
                 let _ = events.send(ClientEvent::Connected(remote.id.to_z32()));
                 let _ = events.send(ClientEvent::Log(format!(
@@ -412,7 +439,13 @@ async fn supervise(
                     let _ = log_tx.send(ClientEvent::Log(line));
                 });
                 tx.send_replace(Some(conn.clone()));
-                let reason = conn.closed().await;
+                let reason = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        tx.send_replace(None);
+                        return;
+                    }
+                    reason = conn.closed() => reason,
+                };
                 tx.send_replace(None);
                 if is_revoked(&reason) {
                     let _ = events.send(ClientEvent::Revoked);
@@ -582,6 +615,98 @@ mod tests {
             );
         }
         server_ep.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_handshake_does_not_block_second_client() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "auctra-iroh-hol-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let server_key = SecretKey::generate();
+        let server_ep = net::build_endpoint_with(
+            server_key,
+            vec![ALPN_RPC.to_vec()],
+            iroh::RelayMode::Disabled,
+        )
+        .await
+        .unwrap();
+        let server_node = server_ep.id().to_z32();
+        let server_port = server_ep
+            .bound_sockets()
+            .first()
+            .expect("bound socket")
+            .port();
+
+        let server_task = tokio::spawn(async move {
+            let incoming = server_ep.accept().await.unwrap();
+            let conn = incoming.accept().unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let mut buf = [0u8; 4];
+            recv.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"PING");
+            send.write_all(b"PONG").await.unwrap();
+            send.finish().unwrap();
+            let _ = conn.closed().await;
+        });
+
+        let mut session = ClientSession::start(ClientConfig {
+            data_dir: dir.clone(),
+            target_node: server_node,
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            relays: Vec::new(),
+            direct: vec![format!("127.0.0.1:{server_port}")],
+            services_secret: None,
+            local_secret: Some(secret.to_string()),
+            relay_only: false,
+        })
+        .await
+        .unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], session.port));
+
+        // Wait for the QUIC link first so the 3s assertion measures handshake isolation, not dial time.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = session.next_event().await {
+                if matches!(ev, ClientEvent::Connected(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("client must connect to local server");
+
+        // First client opens and stalls silently without sending AUCTRA2.
+        let _stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+        // Second client must complete handshake and round-trip well under HANDSHAKE_TIMEOUT (10s).
+        let started = Instant::now();
+        let mut good =
+            tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr))
+                .await
+                .expect("connect must not stall")
+                .unwrap();
+        good.write_all(auctra2_line(secret).as_bytes())
+            .await
+            .unwrap();
+        good.write_all(b"PING").await.unwrap();
+        let mut reply = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(3), good.read_exact(&mut reply))
+            .await
+            .expect("second client must not be blocked by stalled handshake")
+            .unwrap();
+        assert_eq!(&reply, b"PONG");
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        drop(_stalled);
+        drop(good);
+        session.shutdown().await;
+        let _ = server_task.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
